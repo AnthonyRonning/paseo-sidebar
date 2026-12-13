@@ -37,6 +37,7 @@ import {
   type CardDisplaySettings,
   type SidebarHostValues,
 } from "../shared/settings";
+import { rowHighlightColors } from "../shared/colors";
 import { resolveSidebarTypography, sameThemeFontSizes } from "../shared/typography";
 import { LinkGitHubModal } from "./link-github-modal";
 import { SnoozeModal, type SnoozeModalInitialMode } from "./snooze-modal";
@@ -970,6 +971,7 @@ const ShelfHeader = memo(function ShelfHeader({
   const [hovered, setHovered] = useState(false);
   const hoverProps = useMemo(() => webHoverProps(setHovered), []);
   const typography = useMemo(() => resolveSidebarTypography(theme.fontSize), [theme.fontSize]);
+  const highlight = rowHighlightColors(theme.colors);
 
   return (
     <Pressable
@@ -986,9 +988,9 @@ const ShelfHeader = memo(function ShelfHeader({
         paddingVertical: 5,
         borderRadius: 6,
         backgroundColor: pressed
-          ? theme.colors.surface2
+          ? highlight.selectedBg
           : hovered
-            ? theme.colors.surface1
+            ? highlight.hoverBg
             : "transparent",
       })}
     >
