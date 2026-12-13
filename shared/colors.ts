@@ -65,3 +65,40 @@ export function isDarkSurface(surfaceColor: string): boolean {
 export function runningStatusColor(colors: Pick<PluginTheme["colors"], "surface0">): string {
   return isDarkSurface(colors.surface0) ? RUNNING_STATUS_COLOR_DARK : RUNNING_STATUS_COLOR_LIGHT;
 }
+
+export const LIGHT_ROW_SELECTED_BG = "rgba(0, 0, 0, 0.085)";
+export const LIGHT_ROW_HOVER_BG = "rgba(0, 0, 0, 0.045)";
+export const LIGHT_DOT_RING_SELECTED = "#e4e4e7";
+export const LIGHT_DOT_RING_HOVER = "#ededef";
+
+/**
+ * Resolves row selected/hover fill colors with sufficient contrast in both dark and light themes.
+ * In Paseo's light theme, `surface2` sits very close to the sidebar background, so translucent
+ * black overlays provide consistent contrast across light themes while dark mode keeps native tokens.
+ */
+export function rowHighlightColors(
+  colors: Pick<PluginTheme["colors"], "surface0" | "surface1" | "surface2">,
+): {
+  readonly selectedBg: string;
+  readonly hoverBg: string;
+  readonly selectedDotRing: string;
+  readonly hoverDotRing: string;
+  readonly idleDotRing: string;
+} {
+  if (isDarkSurface(colors.surface0)) {
+    return {
+      selectedBg: colors.surface2,
+      hoverBg: colors.surface1,
+      selectedDotRing: colors.surface2,
+      hoverDotRing: colors.surface1,
+      idleDotRing: colors.surface0,
+    };
+  }
+  return {
+    selectedBg: LIGHT_ROW_SELECTED_BG,
+    hoverBg: LIGHT_ROW_HOVER_BG,
+    selectedDotRing: LIGHT_DOT_RING_SELECTED,
+    hoverDotRing: LIGHT_DOT_RING_HOVER,
+    idleDotRing: colors.surface0,
+  };
+}

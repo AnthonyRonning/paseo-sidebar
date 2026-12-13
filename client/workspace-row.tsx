@@ -16,7 +16,7 @@ import {
   type WorkspacePrSummary,
   type WorkspaceSidebarState,
 } from "../shared/metadata";
-import { runningStatusColor } from "../shared/colors";
+import { rowHighlightColors, runningStatusColor } from "../shared/colors";
 import { shouldRecedeWorkspace, type SidebarSection } from "../shared/sections";
 import { DEFAULT_CARD_DISPLAY, type CardDisplaySettings } from "../shared/settings";
 import { resolveSidebarTypography, type SidebarTypography } from "../shared/typography";
@@ -454,7 +454,17 @@ export const WorkspaceRow = memo(function WorkspaceRow({
         ? 0.7
         : 1;
 
-  const rowBgColor = isSelected ? colors.surface2 : hovered ? colors.surface1 : colors.surface0;
+  const highlight = rowHighlightColors(colors);
+  const rowFillColor = isSelected
+    ? highlight.selectedBg
+    : hovered
+      ? highlight.hoverBg
+      : "transparent";
+  const rowBgColor = isSelected
+    ? highlight.selectedDotRing
+    : hovered
+      ? highlight.hoverDotRing
+      : highlight.idleDotRing;
   const dotColor = statusDotColor(effectiveIndicator, isWoke, colors);
   const isWaitingIndicator = effectiveIndicator === "waiting";
 
@@ -529,7 +539,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
           paddingVertical: 5,
           marginHorizontal: 4,
           borderRadius: 6,
-          backgroundColor: isSelected ? colors.surface2 : hovered ? colors.surface1 : "transparent",
+          backgroundColor: rowFillColor,
           opacity: rowOpacity,
         }}
       >
@@ -836,7 +846,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
         paddingVertical: isSingleLine ? 5 : 6,
         marginHorizontal: 4,
         borderRadius: 6,
-        backgroundColor: isSelected ? colors.surface2 : hovered ? colors.surface1 : "transparent",
+        backgroundColor: rowFillColor,
         opacity: rowOpacity,
       }}
     >

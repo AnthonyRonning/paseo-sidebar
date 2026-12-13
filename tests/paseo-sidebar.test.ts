@@ -7,6 +7,9 @@ import { describe, expect, it, vi } from "vitest";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   isDarkSurface,
+  LIGHT_ROW_HOVER_BG,
+  LIGHT_ROW_SELECTED_BG,
+  rowHighlightColors,
   RUNNING_STATUS_COLOR_DARK,
   RUNNING_STATUS_COLOR_LIGHT,
   runningStatusColor,
@@ -1092,6 +1095,24 @@ describe("Theme running status color", () => {
   it("picks Paseo running blue matching the active theme brightness", () => {
     expect(runningStatusColor({ surface0: "#181B1A" })).toBe(RUNNING_STATUS_COLOR_DARK);
     expect(runningStatusColor({ surface0: "#ffffff" })).toBe(RUNNING_STATUS_COLOR_LIGHT);
+  });
+
+  it("uses higher-contrast translucent overlays for selected/hover rows in light mode", () => {
+    const dark = rowHighlightColors({
+      surface0: "#181B1A",
+      surface1: "#202423",
+      surface2: "#2c312f",
+    });
+    expect(dark.selectedBg).toBe("#2c312f");
+    expect(dark.hoverBg).toBe("#202423");
+
+    const light = rowHighlightColors({
+      surface0: "#ffffff",
+      surface1: "#f7f7f7",
+      surface2: "#f1f1f1",
+    });
+    expect(light.selectedBg).toBe(LIGHT_ROW_SELECTED_BG);
+    expect(light.hoverBg).toBe(LIGHT_ROW_HOVER_BG);
   });
 });
 
