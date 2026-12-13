@@ -67,7 +67,11 @@ export function evaluateAutoSettleCandidate(input: {
     return no;
   }
 
-  const resumedAtMs = Math.max(parseMs(state.unsettledAt), parseMs(workspace.lastPromptAt));
+  const resumedAtMs = Math.max(
+    parseMs(state.unsettledAt),
+    parseMs(state.actionAt),
+    parseMs(workspace.lastPromptAt),
+  );
   const prStateChangedAtMs = parseMs(pr?.stateChangedAt);
   const prEventMs =
     pr?.isManualOverride && prStateChangedAtMs > 0
@@ -89,8 +93,8 @@ export function evaluateAutoSettleCandidate(input: {
     }
   }
 
-  // 3. Inactivity (never auto-settle a snoozed workspace for inactivity)
-  if (settings.inactivitySettleDays > 0 && !snooze) {
+  // 3. Inactivity (never auto-settle a snoozed or Action workspace for inactivity)
+  if (settings.inactivitySettleDays > 0 && !snooze && !state.action) {
     const latestActivityMs = computeAutoSettleActivityAtMs(workspace, state);
     if (latestActivityMs > 0 && nowMs - latestActivityMs >= settings.inactivitySettleDays * DAY_MS) {
       return { shouldSettle: true, reason: "inactivity", verifyClosedPrNotMasked: false };
@@ -109,6 +113,7 @@ function computeAutoSettleActivityAtMs(
     parseMs(workspace.statusEnteredAt),
     parseMs(workspace.activityAt),
     parseMs(state.unsettledAt),
+    parseMs(state.actionAt),
     parseMs(state.woke?.at),
     parseMs(workspace.createdAt),
   );
@@ -128,7 +133,9 @@ export function computeNextInactivitySettleMs(input: {
   const { workspace, state, snooze, settings } = input;
   if (settings.inactivitySettleDays <= 0) return null;
   if (workspace.background || workspace.archivingAt != null) return null;
-  if (state.settled || state.hidden || state.autoSettleDisabled || snooze !== null) return null;
+  if (state.settled || state.hidden || state.action || state.autoSettleDisabled || snooze !== null) {
+    return null;
+  }
   if (
     workspace.status === "running" ||
     workspace.status === "waiting" ||

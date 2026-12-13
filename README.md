@@ -4,7 +4,7 @@ An inbox-style sidebar plugin for [Paseo](https://paseo.sh) with **Pinned**, **A
 
 ## Features
 
-- **Stable inbox shelves**: **Pinned**, **Active**, collapsible **Snoozed**, collapsible paged **Settled**, and collapsible **Hidden** (for long-running standing threads).
+- **Stable inbox shelves**: **Pinned**, **Active**, collapsible **Snoozed**, collapsible paged **Settled**, and collapsible **Hidden** (for long-running standing threads). Optionally enable **Action, Review, and Running shelves** and **Keep Done & Woke until replied or triaged** under **Settings > Plugins > Better Sidebar > Shelves & triage** for an explicit triage workflow without auto-read clearing.
 - **Native Paseo row density**: 2-line layout with Paseo's native project icon + corner status indicator, title, right-aligned diffstat or quiet age, and flat `·`-separated subtitle (project, live `Working` / `Waiting` duration, `Done`, `Input`, `Failed`, `Woke`, branch, clickable PR + CI/review icons, and multi-host label). Follows Paseo's **Settings > Appearance** font scale and collapses cleanly to 1 line when subtitle items are turned off.
 - **Visual recession**: Unselected `Working`, `Waiting`, and already-read rows recede gently so rows needing attention stand out without jumping between shelves.
 - **Quick sidebar switching**: Toggle between Better Sidebar and Paseo's default sidebar directly from **Settings > Plugins > Better Sidebar**, the Command Center (**Toggle Better Sidebar view**), or a custom shortcut under **Settings > Shortcuts**.

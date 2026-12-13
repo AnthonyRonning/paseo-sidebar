@@ -94,9 +94,11 @@ const PREVIEW_SAMPLE_CARDS: ReadonlyArray<PreviewSampleCard> = [
  */
 export function CardDisplayPreview({
   cardDisplay,
+  stickyReview = false,
   theme,
 }: {
   readonly cardDisplay: CardDisplaySettings;
+  readonly stickyReview?: boolean;
   readonly theme: PluginTheme;
 }) {
   const { colors } = theme;
@@ -136,19 +138,21 @@ export function CardDisplayPreview({
               indicator: sample.indicator,
               isWoke: false,
               isSelected: false,
+              stickyReview,
             });
           const rowOpacity =
             shouldRecede && (sample.indicator === "running" || sample.indicator === "waiting")
               ? 0.7
               : 1;
-          const dotColor = statusDotColor(sample.indicator, false, colors);
+          const stickyReviewDone = stickyReview && sample.indicator === "done";
+          const dotColor = statusDotColor(sample.indicator, false, colors, { stickyReviewDone });
 
           const statusBadge = cardDisplay.showStatusBadge
             ? sample.indicator === "running"
               ? { label: "Working", color: runningStatusColor(colors), showDuration: true }
               : sample.indicator === "waiting"
                 ? { label: "Waiting", color: runningStatusColor(colors), showDuration: true }
-                : sample.indicator === "attention"
+                : sample.indicator === "attention" || stickyReviewDone
                   ? { label: "Done", color: colors.statusSuccess, showDuration: false }
                   : null
             : null;

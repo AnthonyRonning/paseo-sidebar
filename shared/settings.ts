@@ -42,13 +42,25 @@ export const sidebarLayoutSettings = defineSettings({
   scope: "device",
   version: 1,
   schema: z.object({
+    triageShelves: z.boolean().default(false),
+    stickyReview: z.boolean().default(false),
     collapsedShelves: z
       .object({
+        action: z.boolean().default(false),
+        review: z.boolean().default(false),
+        running: z.boolean().default(false),
         snoozed: z.boolean().default(true),
         settled: z.boolean().default(true),
         hidden: z.boolean().default(true),
       })
-      .default({ snoozed: true, settled: true, hidden: true }),
+      .default({
+        action: false,
+        review: false,
+        running: false,
+        snoozed: true,
+        settled: true,
+        hidden: true,
+      }),
     cardDisplay: CardDisplaySchema.default(DEFAULT_CARD_DISPLAY),
   }),
 });
@@ -109,7 +121,12 @@ export const DEFAULT_HOST_SETTINGS: SidebarHostValues = {
 };
 
 export const DEFAULT_LAYOUT_SETTINGS: SidebarLayoutValues = {
+  triageShelves: false,
+  stickyReview: false,
   collapsedShelves: {
+    action: false,
+    review: false,
+    running: false,
     snoozed: true,
     settled: true,
     hidden: true,

@@ -47,10 +47,13 @@ export async function snoozeWorkspaceTime(
   };
   await writeMeta(paseo, ref, {
     [SNOOZE_META_KEY]: nextSnooze,
-    ...(previousState.woke || previousState.hidden
+    ...(previousState.woke || previousState.hidden || previousState.action
       ? {
           [STATE_META_KEY]: {
             ...previousState,
+            action: false,
+            actionAt: null,
+            actionOrderKey: null,
             woke: null,
             hidden: false,
             hiddenAt: null,
@@ -87,6 +90,9 @@ export async function snoozeWorkspaceGitHub(
   };
   const nextState: WorkspaceSidebarState = {
     ...previousState,
+    action: false,
+    actionAt: null,
+    actionOrderKey: null,
     woke: null,
     hidden: false,
     hiddenAt: null,
@@ -105,9 +111,74 @@ export async function wakeWorkspace(
 ): Promise<void> {
   await writeMeta(paseo, ref, {
     [SNOOZE_META_KEY]: null,
-    ...(previousState.woke
-      ? { [STATE_META_KEY]: { ...previousState, woke: null } satisfies WorkspaceSidebarState }
+    ...(previousState.woke || previousState.action || previousState.settled
+      ? {
+          [STATE_META_KEY]: {
+            ...previousState,
+            settled: false,
+            settledAt: null,
+            settledReason: null,
+            unsettledAt: new Date().toISOString(),
+            action: false,
+            actionAt: null,
+            actionOrderKey: null,
+            woke: null,
+          } satisfies WorkspaceSidebarState,
+        }
       : {}),
+  });
+}
+
+export async function moveToActionWorkspace(
+  paseo: PluginPaseoApi,
+  ref: WorkspaceRef,
+  wasPinned: boolean,
+  previousState: WorkspaceSidebarState,
+): Promise<void> {
+  if (wasPinned) {
+    await paseo.workspaces.ref(ref).setPinned(false);
+  }
+  const nextState: WorkspaceSidebarState = {
+    ...previousState,
+    action: true,
+    actionAt: new Date().toISOString(),
+    actionOrderKey: null,
+    settled: false,
+    settledAt: null,
+    settledReason: null,
+    hidden: false,
+    hiddenAt: null,
+    pinOrderKey: null,
+    activeOrderKey: null,
+    woke: null,
+  };
+  await writeMeta(paseo, ref, {
+    [SNOOZE_META_KEY]: null,
+    [STATE_META_KEY]: nextState,
+  });
+}
+
+export async function moveToReviewWorkspace(
+  paseo: PluginPaseoApi,
+  ref: WorkspaceRef,
+  previousState: WorkspaceSidebarState,
+): Promise<void> {
+  const nextState: WorkspaceSidebarState = {
+    ...previousState,
+    action: false,
+    actionAt: null,
+    actionOrderKey: null,
+    settled: false,
+    settledAt: null,
+    settledReason: null,
+    hidden: false,
+    hiddenAt: null,
+    unsettledAt: new Date().toISOString(),
+    activeOrderKey: null,
+  };
+  await writeMeta(paseo, ref, {
+    [SNOOZE_META_KEY]: null,
+    [STATE_META_KEY]: nextState,
   });
 }
 
@@ -142,6 +213,9 @@ export async function settleWorkspace(
     settled: true,
     settledAt: new Date().toISOString(),
     settledReason: "manual",
+    action: false,
+    actionAt: null,
+    actionOrderKey: null,
     hidden: false,
     hiddenAt: null,
     pinOrderKey: null,
@@ -164,6 +238,9 @@ export async function unsettleWorkspace(
     settled: false,
     settledAt: null,
     settledReason: null,
+    action: false,
+    actionAt: null,
+    actionOrderKey: null,
     unsettledAt: new Date().toISOString(),
     activeOrderKey: null,
   };
@@ -188,6 +265,9 @@ export async function hideWorkspace(
     settled: false,
     settledAt: null,
     settledReason: null,
+    action: false,
+    actionAt: null,
+    actionOrderKey: null,
     pinOrderKey: null,
     activeOrderKey: null,
     woke: null,
@@ -311,7 +391,7 @@ export interface ReorderableSectionItem {
 export async function moveWorkspaceInSection(
   paseo: PluginPaseoApi,
   sectionItems: ReadonlyArray<ReorderableSectionItem>,
-  section: "pinned" | "active",
+  section: "pinned" | "active" | "action" | "review",
   fromIndex: number,
   direction: -1 | 1,
 ): Promise<void> {
@@ -320,7 +400,11 @@ export async function moveWorkspaceInSection(
     sectionItems.map((item) => ({
       key: item.ref.key,
       currentOrderKey:
-        section === "pinned" ? item.state.pinOrderKey : item.state.activeOrderKey,
+        section === "pinned"
+          ? item.state.pinOrderKey
+          : section === "action"
+            ? item.state.actionOrderKey
+            : item.state.activeOrderKey,
     })),
     fromIndex,
     toIndex,
@@ -335,7 +419,9 @@ export async function moveWorkspaceInSection(
       const nextState: WorkspaceSidebarState =
         section === "pinned"
           ? { ...entry.state, pinOrderKey: orderKey }
-          : { ...entry.state, activeOrderKey: orderKey };
+          : section === "action"
+            ? { ...entry.state, actionOrderKey: orderKey }
+            : { ...entry.state, activeOrderKey: orderKey };
       await writeMeta(paseo, entry.ref, { [STATE_META_KEY]: nextState });
     }),
   );

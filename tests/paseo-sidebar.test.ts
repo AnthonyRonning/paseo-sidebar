@@ -41,12 +41,14 @@ import {
   computeReorderAssignments,
   createSidebarWorkspaceQuery,
   formatWorkingDuration,
+  isActionWorkspaceResumed,
   isSettledWorkspaceResumed,
+  isWokeClearedByActivity,
   resolveWorkspaceSection,
   shouldRecedeWorkspace,
   type SidebarGroupKey,
 } from "../shared/sections";
-import { DEFAULT_HOST_SETTINGS } from "../shared/settings";
+import { DEFAULT_HOST_SETTINGS, sidebarLayoutSettings } from "../shared/settings";
 import {
   formatSnoozeBadge,
   formatSnoozeCountdown,
@@ -1219,11 +1221,13 @@ describe("Single-pass sidebar collection queries & metadata caching", () => {
     const grouped: Record<SidebarGroupKey, string[]> = {
       pinned: [],
       active: [],
+      action: [],
+      review: [],
+      running: [],
       snoozed: [],
       settled: [],
       hidden: [],
       timed_snooze: [],
-      icon_carrier: [],
       title_error: [],
     };
     for (const item of filtered) {
@@ -4367,5 +4371,241 @@ describe("Daemon polling, caching, and scheduling optimizations", () => {
       globalThis.fetch = originalFetch;
       vi.useRealTimers();
     }
+  });
+});
+
+describe("Opt-in triage shelves & sticky Review mode", () => {
+  it("defaults to off and parses legacy saved layout settings cleanly", () => {
+    const parsed = sidebarLayoutSettings.schema.parse({
+      collapsedShelves: { snoozed: false, settled: true, hidden: true },
+    });
+    expect(parsed.triageShelves).toBe(false);
+    expect(parsed.stickyReview).toBe(false);
+    expect(parsed.collapsedShelves).toEqual({
+      action: false,
+      review: false,
+      running: false,
+      snoozed: false,
+      settled: true,
+      hidden: true,
+    });
+  });
+
+  it("routes workspaces into Pinned > Action > Review > Running > Snoozed > Settled > Hidden when triageShelves is enabled", () => {
+    const nowMs = Date.parse("2026-12-10T16:00:00.000Z");
+    const actionState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      action: true,
+      actionAt: "2026-12-10T14:00:00.000Z",
+    };
+
+    // Running & waiting go to Running unless pinned/snoozed/hidden
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "running" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        nowMs,
+        triageShelves: true,
+      }),
+    ).toBe("running");
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "waiting" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        nowMs,
+        triageShelves: true,
+      }),
+    ).toBe("running");
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: "2026-12-01T00:00:00.000Z", indicator: "running" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        nowMs,
+        triageShelves: true,
+      }),
+    ).toBe("pinned");
+
+    // Flagged Action item stays in Action while idle, and resumes to Running / Review on reply or input
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "done", lastPromptAt: "2026-12-10T13:00:00.000Z" },
+        state: actionState,
+        snooze: null,
+        nowMs,
+        triageShelves: true,
+      }),
+    ).toBe("action");
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "running", lastPromptAt: "2026-12-10T14:05:00.000Z" },
+        state: actionState,
+        snooze: null,
+        nowMs,
+        triageShelves: true,
+      }),
+    ).toBe("running");
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "done", lastPromptAt: "2026-12-10T14:05:00.000Z" },
+        state: actionState,
+        snooze: null,
+        nowMs,
+        triageShelves: true,
+      }),
+    ).toBe("review");
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "needs_input" },
+        state: actionState,
+        snooze: null,
+        nowMs,
+        triageShelves: true,
+      }),
+    ).toBe("review");
+
+    // Attention, clicked/read done, needs_input, and failed all route to Review
+    for (const indicator of ["attention", "done", "needs_input", "failed"] as const) {
+      expect(
+        resolveWorkspaceSection({
+          snapshot: { pinnedAt: null, indicator },
+          state: DEFAULT_SIDEBAR_STATE,
+          snooze: null,
+          nowMs,
+          triageShelves: true,
+        }),
+      ).toBe("review");
+    }
+
+    // Single-pass query matches classifyWorkspaces in triage mode
+    const fixtures: PluginWorkspaceSnapshot[] = [
+      makeWorkspace("pin", { pinnedAt: "2026-12-10T10:00:00.000Z" }),
+      makeWorkspace("act-2", {
+        metadata: {
+          [STATE_META_KEY]: {
+            ...actionState,
+            actionOrderKey: "00002000",
+          },
+        },
+      }),
+      makeWorkspace("act-1", {
+        metadata: {
+          [STATE_META_KEY]: {
+            ...actionState,
+            actionOrderKey: "00001000",
+          },
+        },
+      }),
+      makeWorkspace("rev-1", { createdAt: "2026-12-10T11:00:00.000Z" }),
+      makeWorkspace("run-1", { indicator: "running", statusEnteredAt: "2026-12-10T15:00:00.000Z" }),
+    ];
+    const expected = classifyWorkspaces(fixtures, { nowMs, triageShelves: true });
+    const query = createSidebarWorkspaceQuery({ nowMs, triageShelves: true });
+    const sorted = fixtures.filter(query.where).sort(query.orderBy);
+    expect(sorted.map((w) => w.id)).toEqual([
+      ...expected.pinned.map((x) => x.snapshot.id),
+      ...expected.action.map((x) => x.snapshot.id),
+      ...expected.review.map((x) => x.snapshot.id),
+      ...expected.running.map((x) => x.snapshot.id),
+    ]);
+    expect(expected.action.map((x) => x.snapshot.id)).toEqual(["act-1", "act-2"]);
+  });
+
+  it("keeps read-done rows prominent and preserves Woke/Action until replied or running when stickyReview is enabled", () => {
+    expect(
+      shouldRecedeWorkspace({
+        indicator: "done",
+        isWoke: false,
+        isSelected: false,
+        stickyReview: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldRecedeWorkspace({
+        indicator: "done",
+        isWoke: false,
+        isSelected: false,
+        stickyReview: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRecedeWorkspace({
+        indicator: "running",
+        isWoke: false,
+        isSelected: false,
+        stickyReview: true,
+      }),
+    ).toBe(true);
+
+    const wokeState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      woke: {
+        at: "2026-12-10T12:00:00.000Z",
+        reason: "github_comment",
+        summary: "Comment from @bob",
+        actor: "bob",
+        url: "https://github.com/org/repo/pull/1#comment-1",
+      },
+    };
+    const actionState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      action: true,
+      actionAt: "2026-12-10T12:00:00.000Z",
+    };
+
+    expect(
+      isWokeClearedByActivity({
+        state: wokeState,
+        indicator: "done",
+        lastPromptAt: "2026-12-10T11:00:00.000Z",
+      }),
+    ).toBe(false);
+    expect(
+      isWokeClearedByActivity({
+        state: wokeState,
+        indicator: "done",
+        lastPromptAt: "2026-12-10T12:05:00.000Z",
+      }),
+    ).toBe(true);
+    expect(
+      isActionWorkspaceResumed({
+        state: actionState,
+        indicator: "done",
+        lastPromptAt: "2026-12-10T11:00:00.000Z",
+      }),
+    ).toBe(false);
+    expect(
+      isActionWorkspaceResumed({
+        state: actionState,
+        indicator: "done",
+        lastPromptAt: "2026-12-10T12:05:00.000Z",
+      }),
+    ).toBe(true);
+  });
+
+  it("protects Action items from inactivity auto-settle", () => {
+    const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+    const actionState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      action: true,
+      actionAt: "2026-12-01T12:00:00.000Z",
+    };
+
+    const decision = evaluateAutoSettleCandidate({
+      workspace: {
+        id: "ws-action",
+        status: "done",
+        createdAt: "2026-12-01T10:00:00.000Z",
+        lastPromptAt: "2026-12-01T10:00:00.000Z",
+      },
+      state: actionState,
+      snooze: null,
+      pr: null,
+      settings: { ...DEFAULT_HOST_SETTINGS, inactivitySettleDays: 3 },
+      nowMs,
+    });
+    expect(decision.shouldSettle).toBe(false);
   });
 });

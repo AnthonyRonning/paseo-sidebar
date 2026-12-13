@@ -71,6 +71,9 @@ export interface WorkspaceSidebarState {
   settledAt: string | null;
   settledReason: SettledReason | null;
   unsettledAt: string | null;
+  action: boolean;
+  actionAt: string | null;
+  actionOrderKey: string | null;
   hidden: boolean;
   hiddenAt: string | null;
   autoSettleDisabled: boolean;
@@ -87,6 +90,9 @@ export const DEFAULT_SIDEBAR_STATE: WorkspaceSidebarState = {
   settledAt: null,
   settledReason: null,
   unsettledAt: null,
+  action: false,
+  actionAt: null,
+  actionOrderKey: null,
   hidden: false,
   hiddenAt: null,
   autoSettleDisabled: false,
@@ -272,10 +278,13 @@ export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
   if (cached !== undefined) return cached;
 
   const settled = obj.settled === undefined ? false : obj.settled;
+  const action = obj.action === undefined ? false : obj.action;
   const hidden = obj.hidden === undefined ? false : obj.hidden;
   const autoSettleDisabled = obj.autoSettleDisabled === undefined ? false : obj.autoSettleDisabled;
   const settledAt = nullableString(obj.settledAt);
   const unsettledAt = nullableString(obj.unsettledAt);
+  const actionAt = nullableString(obj.actionAt);
+  const actionOrderKey = nullableString(obj.actionOrderKey);
   const hiddenAt = nullableString(obj.hiddenAt);
   const pinOrderKey = nullableString(obj.pinOrderKey);
   const activeOrderKey = nullableString(obj.activeOrderKey);
@@ -286,10 +295,13 @@ export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
   let result: WorkspaceSidebarState = DEFAULT_SIDEBAR_STATE;
   if (
     typeof settled === "boolean" &&
+    typeof action === "boolean" &&
     typeof hidden === "boolean" &&
     typeof autoSettleDisabled === "boolean" &&
     settledAt !== undefined &&
     unsettledAt !== undefined &&
+    actionAt !== undefined &&
+    actionOrderKey !== undefined &&
     hiddenAt !== undefined &&
     pinOrderKey !== undefined &&
     activeOrderKey !== undefined &&
@@ -311,6 +323,9 @@ export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
         settledAt,
         settledReason: settledReason as SettledReason | null,
         unsettledAt,
+        action,
+        actionAt,
+        actionOrderKey,
         hidden,
         hiddenAt,
         autoSettleDisabled,
