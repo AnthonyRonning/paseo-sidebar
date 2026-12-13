@@ -1,13 +1,20 @@
 import { parseGitHubUrl } from "../shared/github-url";
 import {
+  createSingleTargetSnoozeView,
+  getGitHubSnoozeWatches,
+  gitHubTargetIdentity,
+  hasPendingGitHubBaselines,
   PR_META_KEY,
   prSummariesEqual,
   readSidebarState,
   readWorkspacePr,
   readWorkspaceSnooze,
   SNOOZE_META_KEY,
+  withUpdatedGitHubWatchBaselines,
+  type GitHubBaseline,
   type GitHubSnooze,
   type GitHubTarget,
+  type GitHubWatchedTarget,
   type WorkspacePrSummary,
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
@@ -68,6 +75,7 @@ interface PendingBaselineEntry {
   readonly workspace: PaseoWorkspace;
   readonly snooze: WorkspaceSnooze;
   readonly github: GitHubSnooze;
+  readonly target: GitHubTarget;
   readonly matchesManualPr: boolean;
 }
 
@@ -76,6 +84,12 @@ interface ActiveGitHubSnoozeEntry {
   readonly state: WorkspaceSidebarState;
   readonly snooze: WorkspaceSnooze;
   readonly github: GitHubSnooze;
+  readonly watch: GitHubWatchedTarget;
+  readonly isMultiTarget: boolean;
+}
+
+function probeMemoryKey(workspaceId: string, target: GitHubTarget): string {
+  return `${workspaceId}:${gitHubTargetIdentity(target)}`;
 }
 
 function upsertProbeItem(
@@ -155,14 +169,24 @@ export class GitHubPoller {
   }
 
   clearWorkspace(workspaceId: string): void {
-    this.probeMemory.delete(workspaceId);
+    this.clearProbeMemoryForWorkspace(workspaceId);
     this.lastCheckRequestHandled.delete(workspaceId);
     this.manualPrRefreshSeq.delete(workspaceId);
   }
 
   clearSnoozeTracking(workspaceId: string): void {
-    this.probeMemory.delete(workspaceId);
+    this.clearProbeMemoryForWorkspace(workspaceId);
     this.lastCheckRequestHandled.delete(workspaceId);
+  }
+
+  private clearProbeMemoryForWorkspace(workspaceId: string): void {
+    this.probeMemory.delete(workspaceId);
+    const prefix = `${workspaceId}:`;
+    for (const key of this.probeMemory.keys()) {
+      if (key.startsWith(prefix)) {
+        this.probeMemory.delete(key);
+      }
+    }
   }
 
   bumpManualPrRefreshSeq(workspaceId: string): number {
@@ -239,19 +263,24 @@ export class GitHubPoller {
   ): boolean {
     const github = snooze.github;
     const runtimePr = workspace.githubRuntime?.pullRequest;
-    if (
-      !github?.baseline ||
-      github.target.kind !== "pr" ||
-      !runtimePr ||
-      !this.runtimePrMatchesTarget(runtimePr, github.target)
-    ) {
+    if (!github || !runtimePr) return false;
+    const watches = getGitHubSnoozeWatches(github);
+    const isMultiTarget = watches.length > 1;
+    const matchingWatch = watches.find(
+      (watch) =>
+        watch.baseline !== null &&
+        watch.target.kind === "pr" &&
+        this.runtimePrMatchesTarget(runtimePr, watch.target),
+    );
+    if (!matchingWatch) {
       return false;
     }
 
+    const singleGithub = createSingleTargetSnoozeView(github, matchingWatch);
     const runtimeState = runtimePr.isMerged ? "MERGED" : runtimePr.state.toUpperCase();
     const nowIso = new Date().toISOString();
     const refreshedAt = workspace.githubRuntime?.refreshedAt ?? null;
-    const manualPrPatch = snoozeMatchesManualPr(state, github.target) && state.githubTarget
+    const manualPrPatch = snoozeMatchesManualPr(state, matchingWatch.target) && state.githubTarget
       ? (() => {
           const nextSummary = this.buildManualPrSummaryFromRuntime(
             state.githubTarget,
@@ -267,12 +296,13 @@ export class GitHubPoller {
 
     if (runtimeState === "MERGED" || runtimeState === "CLOSED") {
       const transition = evaluateTargetStateTransition({
-        github,
+        github: singleGithub,
         state,
         currentState: runtimeState,
         updatedAt: refreshedAt ?? nowIso,
         settings: this.ctx.getSettings(),
         nowIso,
+        isMultiTarget,
       });
       if (transition?.kind === "auto_settle") {
         void this.ctx.settleWorkspace(
@@ -296,11 +326,11 @@ export class GitHubPoller {
       const snoozedMs = Date.parse(snooze.snoozedAt);
       if (Number.isFinite(refreshedMs) && Number.isFinite(snoozedMs) && refreshedMs > snoozedMs) {
         const runtimeChecks = deriveChecksState(runtimePr);
-        if (runtimeChecks !== null && runtimeChecks !== github.baseline.checksState) {
+        if (runtimeChecks !== null && runtimeChecks !== matchingWatch.baseline!.checksState) {
           const checksOutcome = evaluateProbeChecksTransition({
-            github,
+            github: singleGithub,
             probe: {
-              target: github.target,
+              target: matchingWatch.target,
               state: runtimeState,
               isDraft: Boolean(runtimePr.isDraft),
               updatedAt: refreshedAt,
@@ -311,6 +341,7 @@ export class GitHubPoller {
               checksState: runtimeChecks,
             },
             nowIso,
+            isMultiTarget,
           });
           if (checksOutcome.kind === "wake") {
             void this.ctx.wakeWorkspace(workspace.id, state, checksOutcome.woke, manualPrPatch);
@@ -477,34 +508,38 @@ export class GitHubPoller {
       const workspace = this.ctx.workspaces.get(workspaceId);
       if (!workspace || workspace.background || workspace.archivingAt != null) continue;
       const snooze = readWorkspaceSnooze(workspace.metadata);
-      if (!snooze?.github || snooze.github.baseline) continue;
+      if (!snooze?.github || !hasPendingGitHubBaselines(snooze.github)) continue;
 
       this.baselineInFlight.add(workspaceId);
       claimedIds.push(workspaceId);
 
       const state = readSidebarState(workspace.metadata);
-      const target = snooze.github.target;
-      const matchesManualPr = snoozeMatchesManualPr(state, target);
-
-      const bucket = getBucket(target.host);
-      bucket.baselines.push({
-        workspaceId,
-        workspace,
-        snooze,
-        github: snooze.github,
-        matchesManualPr,
-      });
-
       const triggers = snooze.github.triggers;
-      upsertProbeItem(bucket.probeItems, {
-        key: gitHubTargetKey(target),
-        target,
-        includeChecks: triggers.checks || matchesManualPr,
-        includeComments: triggers.comments,
-        includeReviews: target.kind === "pr" && triggers.reviews,
-        includeHeadSha: target.kind === "pr" && triggers.commits,
-        includeReviewDecision: matchesManualPr,
-      });
+      for (const watch of getGitHubSnoozeWatches(snooze.github)) {
+        if (watch.baseline !== null) continue;
+        const target = watch.target;
+        const matchesManualPr = snoozeMatchesManualPr(state, target);
+
+        const bucket = getBucket(target.host);
+        bucket.baselines.push({
+          workspaceId,
+          workspace,
+          snooze,
+          github: snooze.github,
+          target,
+          matchesManualPr,
+        });
+
+        upsertProbeItem(bucket.probeItems, {
+          key: gitHubTargetKey(target),
+          target,
+          includeChecks: triggers.checks || matchesManualPr,
+          includeComments: triggers.comments,
+          includeReviews: target.kind === "pr" && triggers.reviews,
+          includeHeadSha: target.kind === "pr" && triggers.commits,
+          includeReviewDecision: matchesManualPr,
+        });
+      }
     }
 
     for (const workspace of manualPrWorkspaces) {
@@ -585,73 +620,83 @@ export class GitHubPoller {
     const state = readSidebarState(workspace.metadata);
     if (!snooze?.github) return;
 
-    if (!snooze.github.baseline) {
+    if (hasPendingGitHubBaselines(snooze.github)) {
       await this.captureBaselineForWorkspace(workspaceId);
       return;
     }
 
-    const target: GitHubTarget = snooze.github.target;
-    const matchesManualPr = snoozeMatchesManualPr(state, target);
-    const effectiveOptions: TargetDetailFetchOptions = detailOptions ?? {
-      includeChecks: snooze.github.triggers.checks || matchesManualPr,
-      includeComments: snooze.github.triggers.comments,
-      includeReviews: target.kind === "pr" && snooze.github.triggers.reviews,
-      includeReviewThreads: target.kind === "pr" && snooze.github.triggers.comments,
-      includeCommits: target.kind === "pr" && snooze.github.triggers.commits,
-    };
-    const needActorCheck =
-      effectiveOptions.includeComments !== false ||
-      effectiveOptions.includeReviews !== false ||
-      effectiveOptions.includeReviewThreads !== false ||
-      effectiveOptions.includeCommits !== false;
-    const needGitEmail =
-      target.kind === "pr" &&
-      snooze.github.triggers.commits &&
-      effectiveOptions.includeCommits !== false;
-    const emailCwd = needGitEmail
-      ? (workspace.projectRootPath || workspace.workspaceDirectory)
-      : null;
-
+    const watches = getGitHubSnoozeWatches(snooze.github);
+    const isMultiTarget = watches.length > 1;
     const settings = this.ctx.getSettings();
-    const fetchDetail = () => {
-      if (!detailCache) {
-        return fetchTargetDetail(target, effectiveOptions, this.ctx.authStore, settings);
-      }
-      const mask = [
-        effectiveOptions.includeChecks ? "1" : "0",
-        effectiveOptions.includeComments !== false ? "1" : "0",
-        effectiveOptions.includeReviews !== false ? "1" : "0",
-        effectiveOptions.includeReviewThreads !== false ? "1" : "0",
-        effectiveOptions.includeCommits !== false ? "1" : "0",
-      ].join("");
-      const cacheKey = `${target.host.toLowerCase()}:${gitHubTargetKey(target)}:${mask}`;
-      let promise = detailCache.get(cacheKey);
-      if (!promise) {
-        promise = fetchTargetDetail(target, effectiveOptions, this.ctx.authStore, settings);
-        detailCache.set(cacheKey, promise);
-      }
-      return promise;
-    };
 
-    const [detailResult, selfLogin, selfEmail] = await Promise.all([
-      fetchDetail(),
-      needActorCheck
-        ? this.ctx.authStore.resolveSelfLogin(target.host, settings)
-        : Promise.resolve(null),
-      emailCwd ? this.ctx.authStore.resolveGitEmail(emailCwd) : Promise.resolve(null),
-    ]);
+    for (let idx = 0; idx < watches.length; idx += 1) {
+      const watch = watches[idx]!;
+      if (!watch.baseline || this.ctx.isDisposed()) continue;
+      const target: GitHubTarget = watch.target;
+      const matchesManualPr = snoozeMatchesManualPr(state, target);
+      const effectiveOptions: TargetDetailFetchOptions = detailOptions ?? {
+        includeChecks: snooze.github.triggers.checks || matchesManualPr,
+        includeComments: snooze.github.triggers.comments,
+        includeReviews: target.kind === "pr" && snooze.github.triggers.reviews,
+        includeReviewThreads: target.kind === "pr" && snooze.github.triggers.comments,
+        includeCommits: target.kind === "pr" && snooze.github.triggers.commits,
+      };
+      const needActorCheck =
+        effectiveOptions.includeComments !== false ||
+        effectiveOptions.includeReviews !== false ||
+        effectiveOptions.includeReviewThreads !== false ||
+        effectiveOptions.includeCommits !== false;
+      const needGitEmail =
+        target.kind === "pr" &&
+        snooze.github.triggers.commits &&
+        effectiveOptions.includeCommits !== false;
+      const emailCwd = needGitEmail
+        ? (workspace.projectRootPath || workspace.workspaceDirectory)
+        : null;
 
-    this.applyRateLimit(target.host, detailResult);
-    if (this.ctx.isDisposed()) return;
+      const fetchDetail = () => {
+        if (!detailCache) {
+          return fetchTargetDetail(target, effectiveOptions, this.ctx.authStore, settings);
+        }
+        const mask = [
+          effectiveOptions.includeChecks ? "1" : "0",
+          effectiveOptions.includeComments !== false ? "1" : "0",
+          effectiveOptions.includeReviews !== false ? "1" : "0",
+          effectiveOptions.includeReviewThreads !== false ? "1" : "0",
+          effectiveOptions.includeCommits !== false ? "1" : "0",
+        ].join("");
+        const cacheKey = `${target.host.toLowerCase()}:${gitHubTargetKey(target)}:${mask}`;
+        let promise = detailCache.get(cacheKey);
+        if (!promise) {
+          promise = fetchTargetDetail(target, effectiveOptions, this.ctx.authStore, settings);
+          detailCache.set(cacheKey, promise);
+        }
+        return promise;
+      };
 
-    await this.applyStage2SnoozeOutcome(
-      workspaceId,
-      clearRequest,
-      detailResult.data,
-      detailResult.error,
-      selfLogin,
-      selfEmail,
-    );
+      const [detailResult, selfLogin, selfEmail] = await Promise.all([
+        fetchDetail(),
+        needActorCheck
+          ? this.ctx.authStore.resolveSelfLogin(target.host, settings)
+          : Promise.resolve(null),
+        emailCwd ? this.ctx.authStore.resolveGitEmail(emailCwd) : Promise.resolve(null),
+      ]);
+
+      this.applyRateLimit(target.host, detailResult);
+      if (this.ctx.isDisposed()) return;
+
+      const settledOrWoke = await this.applyStage2SnoozeOutcome(
+        workspaceId,
+        clearRequest && idx === watches.length - 1,
+        target,
+        isMultiTarget,
+        detailResult.data,
+        detailResult.error,
+        selfLogin,
+        selfEmail,
+      );
+      if (settledOrWoke) return;
+    }
   }
 
   private listActiveGitHubSnoozes(): ActiveGitHubSnoozeEntry[] {
@@ -666,12 +711,19 @@ export class GitHubPoller {
       ) {
         continue;
       }
-      result.push({
-        workspace,
-        state: readSidebarState(workspace.metadata),
-        snooze,
-        github: snooze.github,
-      });
+      const state = readSidebarState(workspace.metadata);
+      const watches = getGitHubSnoozeWatches(snooze.github);
+      const isMultiTarget = watches.length > 1;
+      for (const watch of watches) {
+        result.push({
+          workspace,
+          state,
+          snooze,
+          github: snooze.github,
+          watch,
+          isMultiTarget,
+        });
+      }
     }
     return result;
   }
@@ -703,7 +755,9 @@ export class GitHubPoller {
       if (this.ctx.isLocallySettled(workspace.id)) continue;
       const snooze = readWorkspaceSnooze(workspace.metadata);
       if (snooze && (snooze.mode === "github" || snooze.mode === "github+time") && snooze.github) {
-        hosts.add(snooze.github.target.host.toLowerCase());
+        for (const watch of getGitHubSnoozeWatches(snooze.github)) {
+          hosts.add(watch.target.host.toLowerCase());
+        }
       }
       const state = readSidebarState(workspace.metadata);
       if (
@@ -803,32 +857,36 @@ export class GitHubPoller {
       readonly options: TargetDetailFetchOptions;
     }> = [];
 
-    const writeBaseline = async (
+    const baselineUpdatesByWs = new Map<string, Map<string, GitHubBaseline>>();
+    const manualPrUpdatesByWs = new Map<string, WorkspacePrSummary>();
+    const errorsByWs = new Map<string, string>();
+    const fallbackSnoozeByWs = new Map<string, WorkspaceSnooze>();
+    const workspaceByWs = new Map<string, PaseoWorkspace>();
+
+    const recordBaseline = (
       entry: PendingBaselineEntry,
       probe: TargetProbeSnapshot,
       detail: TargetDetailSnapshot | null,
     ) => {
-      const { workspaceId, workspace, snooze, github } = entry;
+      const { workspaceId, workspace, snooze, target } = entry;
       const nowIso = new Date().toISOString();
       const baseline = detail
         ? buildBaselineFromDetail(detail, snooze.snoozedAt, nowIso)
         : buildBaselineFromProbe(probe, snooze.snoozedAt, nowIso);
       const prSummarySource: GitHubPrStatusSnapshot = detail ?? probe;
 
+      let map = baselineUpdatesByWs.get(workspaceId);
+      if (!map) {
+        map = new Map();
+        baselineUpdatesByWs.set(workspaceId, map);
+      }
+      map.set(gitHubTargetIdentity(target), baseline);
+      fallbackSnoozeByWs.set(workspaceId, snooze);
+      workspaceByWs.set(workspaceId, workspace);
+
       const latestWorkspace = this.ctx.workspaces.get(workspaceId) ?? workspace;
       const latestState = readSidebarState(latestWorkspace.metadata);
-      const patch: Record<string, unknown> = {
-        [SNOOZE_META_KEY]: {
-          ...snooze,
-          github: {
-            ...github,
-            baseline,
-            status: "watching",
-            lastError: null,
-          },
-        } satisfies WorkspaceSnooze,
-      };
-      if (snoozeMatchesManualPr(latestState, github.target) && latestState.githubTarget) {
+      if (snoozeMatchesManualPr(latestState, target) && latestState.githubTarget) {
         const nextSummary = buildManualPrSummary(
           latestState.githubTarget,
           prSummarySource,
@@ -836,79 +894,108 @@ export class GitHubPoller {
         );
         const currentMirrored = readWorkspacePr(latestWorkspace.metadata);
         if (!prSummariesEqual(currentMirrored, nextSummary)) {
-          patch[PR_META_KEY] = nextSummary;
+          manualPrUpdatesByWs.set(workspaceId, nextSummary);
         }
       }
+    };
 
-      await this.ctx.safeSetMetadata(workspaceId, patch);
+    const flushBaselineWrites = async () => {
+      const affectedIds = new Set<string>([
+        ...baselineUpdatesByWs.keys(),
+        ...errorsByWs.keys(),
+      ]);
+      for (const workspaceId of affectedIds) {
+        if (this.ctx.isDisposed()) return;
+        const latestWorkspace =
+          this.ctx.workspaces.get(workspaceId) ?? workspaceByWs.get(workspaceId);
+        const latestSnooze =
+          (latestWorkspace ? readWorkspaceSnooze(latestWorkspace.metadata) : null) ??
+          fallbackSnoozeByWs.get(workspaceId);
+        if (!latestSnooze?.github) continue;
+
+        const updates = baselineUpdatesByWs.get(workspaceId) ?? new Map<string, GitHubBaseline>();
+        const errorMessage = errorsByWs.get(workspaceId);
+        const nextGithub = withUpdatedGitHubWatchBaselines(
+          latestSnooze.github,
+          updates,
+          errorMessage ? { status: "error", lastError: errorMessage } : undefined,
+        );
+        const manualPr = manualPrUpdatesByWs.get(workspaceId);
+        const patch: Record<string, unknown> = {
+          [SNOOZE_META_KEY]: {
+            ...latestSnooze,
+            github: nextGithub,
+          } satisfies WorkspaceSnooze,
+          ...(manualPr ? { [PR_META_KEY]: manualPr } : {}),
+        };
+        await this.ctx.safeSetMetadata(workspaceId, patch);
+      }
+      baselineUpdatesByWs.clear();
+      manualPrUpdatesByWs.clear();
+      errorsByWs.clear();
     };
 
     for (const entry of entries) {
       if (this.ctx.isDisposed()) return;
-      const { workspaceId, snooze, github, matchesManualPr } = entry;
-      const targetKey = gitHubTargetKey(github.target);
+      const { workspaceId, workspace, snooze, github, target, matchesManualPr } = entry;
+      const targetKey = gitHubTargetKey(target);
       const probe = probeResult.snapshots.get(targetKey);
 
       if (!probe) {
         const errorMessage = probeResult.missingKeys.has(targetKey)
-          ? `${github.target.kind === "pr" ? "PR" : "Issue"} #${github.target.number} not found`
+          ? `${target.kind === "pr" ? "PR" : "Issue"} #${target.number} not found`
           : (probeResult.error ?? "Could not fetch GitHub target");
-        await this.ctx.safeSetMetadata(workspaceId, {
-          [SNOOZE_META_KEY]: {
-            ...snooze,
-            github: {
-              ...github,
-              status: "error",
-              lastError: errorMessage,
-            },
-          } satisfies WorkspaceSnooze,
-        });
+        errorsByWs.set(workspaceId, errorMessage);
+        fallbackSnoozeByWs.set(workspaceId, snooze);
+        workspaceByWs.set(workspaceId, workspace);
         continue;
       }
 
       // Seed exact Stage-1 counts into probeMemory so the next poll does zero phantom Stage-2 fetches.
-      this.probeMemory.set(workspaceId, toProbeMemoryState(probe));
+      this.probeMemory.set(probeMemoryKey(workspaceId, target), toProbeMemoryState(probe));
 
       if (canBuildBaselineFromProbe(probe, snooze.snoozedAt)) {
-        await writeBaseline(entry, probe, null);
+        recordBaseline(entry, probe, null);
       } else {
         const options: TargetDetailFetchOptions = {
           includeChecks: github.triggers.checks || matchesManualPr,
           includeComments: github.triggers.comments,
-          includeReviews: github.target.kind === "pr" && github.triggers.reviews,
-          includeReviewThreads: github.target.kind === "pr" && github.triggers.comments,
+          includeReviews: target.kind === "pr" && github.triggers.reviews,
+          includeReviewThreads: target.kind === "pr" && github.triggers.comments,
           includeCommits: false,
         };
         const detailKey = `baseline:${targetKey}`;
         const prefetched =
           prefetchedDetails?.get(detailKey) ?? prefetchedDetails?.get(targetKey) ?? null;
         if (prefetched) {
-          await writeBaseline(entry, probe, prefetched);
+          recordBaseline(entry, probe, prefetched);
         } else {
           needsDetail.push({ entry, probe, detailKey, options });
         }
       }
     }
 
-    if (needsDetail.length === 0 || this.ctx.isDisposed()) return;
+    if (needsDetail.length > 0 && !this.ctx.isDisposed()) {
+      const batchItemsByKey = new Map<string, DetailTargetBatchItem>();
+      for (const item of needsDetail) {
+        mergeDetailBatchItem(batchItemsByKey, item.detailKey, item.entry.target, item.options);
+      }
 
-    const batchItemsByKey = new Map<string, DetailTargetBatchItem>();
-    for (const item of needsDetail) {
-      mergeDetailBatchItem(batchItemsByKey, item.detailKey, item.entry.github.target, item.options);
+      const detailBatch = await fetchTargetsDetailBatch(
+        host,
+        Array.from(batchItemsByKey.values()),
+        this.ctx.authStore,
+        this.ctx.getSettings(),
+      );
+      this.applyRateLimit(host, detailBatch);
+
+      for (const item of needsDetail) {
+        if (this.ctx.isDisposed()) return;
+        recordBaseline(item.entry, item.probe, detailBatch.snapshots.get(item.detailKey) ?? null);
+      }
     }
 
-    const detailBatch = await fetchTargetsDetailBatch(
-      host,
-      Array.from(batchItemsByKey.values()),
-      this.ctx.authStore,
-      this.ctx.getSettings(),
-    );
-    this.applyRateLimit(host, detailBatch);
-
-    await runBounded(needsDetail, STARTUP_CONCURRENCY, async (item) => {
-      if (this.ctx.isDisposed()) return;
-      await writeBaseline(item.entry, item.probe, detailBatch.snapshots.get(item.detailKey) ?? null);
-    });
+    await flushBaselineWrites();
   }
 
   private async pollGitHubTargets(): Promise<void> {
@@ -943,12 +1030,12 @@ export class GitHubPoller {
 
       const pendingBaselineSameManualPrIds = new Set<string>();
       for (const entry of activeSnoozes) {
-        const target = entry.github.target;
+        const target = entry.watch.target;
         const triggers = entry.github.triggers;
         const isPr = target.kind === "pr";
         const key = gitHubTargetKey(target);
 
-        if (!entry.github.baseline) {
+        if (!entry.watch.baseline) {
           if (this.baselineInFlight.has(entry.workspace.id)) continue;
           const matchesManualPr = snoozeMatchesManualPr(entry.state, target);
           if (matchesManualPr) pendingBaselineSameManualPrIds.add(entry.workspace.id);
@@ -958,6 +1045,7 @@ export class GitHubPoller {
             workspace: entry.workspace,
             snooze: entry.snooze,
             github: entry.github,
+            target,
             matchesManualPr,
           });
           upsertProbeItem(bucket.probeItems, {
@@ -1003,6 +1091,7 @@ export class GitHubPoller {
 
       const nowMs = Date.now();
       let hadTransportError = false;
+      const resolvedWorkspaceIds = new Set<string>();
       await Promise.all(
         Array.from(byHost.entries(), async ([host, bucket]) => {
           if (this.ctx.isDisposed()) return;
@@ -1031,11 +1120,12 @@ export class GitHubPoller {
           }
 
           const snoozeHandledManualPrIds = new Set<string>();
-          const activeSnoozeTargetKeyByWs = new Map<string, string>();
+          const activeSnoozeTargetKeysByWs = new Map<string, Set<string>>();
           const stage2SnoozeTasks: Array<{
             readonly workspaceId: string;
             readonly targetKey: string;
             readonly target: GitHubTarget;
+            readonly isMultiTarget: boolean;
             readonly detailOptions: TargetDetailFetchOptions;
           }> = [];
           const stage2BaselineEntries: Array<{
@@ -1045,12 +1135,15 @@ export class GitHubPoller {
 
           const stage1OnlyBaselines: PendingBaselineEntry[] = [];
           for (const baselineEntry of bucket.pendingBaselines) {
-            const targetKey = gitHubTargetKey(baselineEntry.github.target);
+            const targetKey = gitHubTargetKey(baselineEntry.target);
             const probe = probeResult.snapshots.get(targetKey);
             if (!probe || canBuildBaselineFromProbe(probe, baselineEntry.snooze.snoozedAt)) {
               stage1OnlyBaselines.push(baselineEntry);
             } else {
-              this.probeMemory.set(baselineEntry.workspaceId, toProbeMemoryState(probe));
+              this.probeMemory.set(
+                probeMemoryKey(baselineEntry.workspaceId, baselineEntry.target),
+                toProbeMemoryState(probe),
+              );
               stage2BaselineEntries.push({
                 entry: baselineEntry,
                 options: {
@@ -1058,10 +1151,10 @@ export class GitHubPoller {
                     baselineEntry.github.triggers.checks || baselineEntry.matchesManualPr,
                   includeComments: baselineEntry.github.triggers.comments,
                   includeReviews:
-                    baselineEntry.github.target.kind === "pr" &&
+                    baselineEntry.target.kind === "pr" &&
                     baselineEntry.github.triggers.reviews,
                   includeReviewThreads:
-                    baselineEntry.github.target.kind === "pr" &&
+                    baselineEntry.target.kind === "pr" &&
                     baselineEntry.github.triggers.comments,
                   includeCommits: false,
                 },
@@ -1075,8 +1168,15 @@ export class GitHubPoller {
           for (const entry of bucket.snoozes) {
             if (this.ctx.isDisposed()) return;
             const workspaceId = entry.workspace.id;
-            const targetKey = gitHubTargetKey(entry.github.target);
-            activeSnoozeTargetKeyByWs.set(workspaceId, targetKey);
+            if (resolvedWorkspaceIds.has(workspaceId)) continue;
+            const target = entry.watch.target;
+            const targetKey = gitHubTargetKey(target);
+            let wsKeys = activeSnoozeTargetKeysByWs.get(workspaceId);
+            if (!wsKeys) {
+              wsKeys = new Set();
+              activeSnoozeTargetKeysByWs.set(workspaceId, wsKeys);
+            }
+            wsKeys.add(targetKey);
             const probe = probeResult.snapshots.get(targetKey);
             if (!probe) {
               if (probeResult.missingKeys.has(targetKey) && entry.github.status !== "error") {
@@ -1086,7 +1186,7 @@ export class GitHubPoller {
                     github: {
                       ...entry.github,
                       status: "error",
-                      lastError: `${entry.github.target.kind === "pr" ? "PR" : "Issue"} #${entry.github.target.number} not found`,
+                      lastError: `${target.kind === "pr" ? "PR" : "Issue"} #${target.number} not found`,
                     },
                   } satisfies WorkspaceSnooze,
                 });
@@ -1094,20 +1194,22 @@ export class GitHubPoller {
               continue;
             }
 
-            const previous = this.probeMemory.get(workspaceId);
+            const memKey = probeMemoryKey(workspaceId, target);
+            const previous = this.probeMemory.get(memKey);
             const deltaPlan = analyzeProbeDelta(
               probe,
               previous,
-              entry.github.baseline!,
+              entry.watch.baseline!,
               entry.github.triggers,
             );
-            this.probeMemory.set(workspaceId, toProbeMemoryState(probe));
+            this.probeMemory.set(memKey, toProbeMemoryState(probe));
 
             const latestWorkspace = this.ctx.workspaces.get(workspaceId) ?? entry.workspace;
             const latestState = readSidebarState(latestWorkspace.metadata);
             const matchesManualPr =
               latestState.githubTarget?.kind === "pr" &&
               gitHubTargetKey(latestState.githubTarget) === targetKey;
+            const singleGithub = createSingleTargetSnoozeView(entry.github, entry.watch);
 
             const buildManualPrPatchIfNeeded = (nowIso: string) => {
               if (!matchesManualPr || !latestState.githubTarget) return undefined;
@@ -1120,27 +1222,32 @@ export class GitHubPoller {
 
             const clearTransientErrorIfNeeded = async () => {
               if (entry.github.status === "error") {
-                await this.ctx.safeSetMetadata(workspaceId, {
-                  [SNOOZE_META_KEY]: {
-                    ...entry.snooze,
-                    github: { ...entry.github, status: "watching", lastError: null },
-                  } satisfies WorkspaceSnooze,
-                });
+                const latestSnooze = readWorkspaceSnooze(latestWorkspace.metadata) ?? entry.snooze;
+                if (latestSnooze.github) {
+                  await this.ctx.safeSetMetadata(workspaceId, {
+                    [SNOOZE_META_KEY]: {
+                      ...latestSnooze,
+                      github: { ...latestSnooze.github, status: "watching", lastError: null },
+                    } satisfies WorkspaceSnooze,
+                  });
+                }
               }
             };
 
             const nowIso = new Date().toISOString();
             const stateTransition = evaluateTargetStateTransition({
-              github: entry.github,
+              github: singleGithub,
               state: latestState,
               currentState: probe.state,
               updatedAt: probe.updatedAt,
               settings: this.ctx.getSettings(),
               nowIso,
+              isMultiTarget: entry.isMultiTarget,
             });
             if (stateTransition) {
               if (matchesManualPr) snoozeHandledManualPrIds.add(workspaceId);
               const manualPrPatch = buildManualPrPatchIfNeeded(nowIso);
+              resolvedWorkspaceIds.add(workspaceId);
               if (stateTransition.kind === "wake") {
                 await this.ctx.wakeWorkspace(
                   workspaceId,
@@ -1167,12 +1274,14 @@ export class GitHubPoller {
 
             if (deltaPlan.kind === "checks_only") {
               const checksOutcome = evaluateProbeChecksTransition({
-                github: entry.github,
+                github: singleGithub,
                 probe,
                 nowIso,
+                isMultiTarget: entry.isMultiTarget,
               });
               if (checksOutcome.kind === "wake") {
                 if (matchesManualPr) snoozeHandledManualPrIds.add(workspaceId);
+                resolvedWorkspaceIds.add(workspaceId);
                 await this.ctx.wakeWorkspace(
                   workspaceId,
                   latestState,
@@ -1189,7 +1298,8 @@ export class GitHubPoller {
             stage2SnoozeTasks.push({
               workspaceId,
               targetKey,
-              target: entry.github.target,
+              target,
+              isMultiTarget: entry.isMultiTarget,
               detailOptions: {
                 includeChecks: entry.github.triggers.checks || matchesManualPr,
                 includeComments: deltaPlan.includeComments,
@@ -1206,6 +1316,7 @@ export class GitHubPoller {
               probeResult,
               stage2SnoozeTasks,
               stage2BaselineEntries,
+              resolvedWorkspaceIds,
             );
           }
 
@@ -1217,7 +1328,7 @@ export class GitHubPoller {
             const probe = probeResult.snapshots.get(targetKey);
             if (!probe) continue;
             const isGitHubSnoozedOnSameTarget =
-              activeSnoozeTargetKeyByWs.get(workspaceId) === targetKey;
+              activeSnoozeTargetKeysByWs.get(workspaceId)?.has(targetKey) ?? false;
             await this.applyManualPrSnapshot(workspaceId, entry.target, probe, {
               evaluateAutoSettle: !isGitHubSnoozedOnSameTarget,
             });
@@ -1249,12 +1360,14 @@ export class GitHubPoller {
       readonly workspaceId: string;
       readonly targetKey: string;
       readonly target: GitHubTarget;
+      readonly isMultiTarget: boolean;
       readonly detailOptions: TargetDetailFetchOptions;
     }>,
     stage2BaselineEntries: ReadonlyArray<{
       readonly entry: PendingBaselineEntry;
       readonly options: TargetDetailFetchOptions;
     }>,
+    resolvedWorkspaceIds: Set<string>,
   ): Promise<void> {
     const detailItemsByKey = new Map<string, DetailTargetBatchItem>();
     let anyTaskNeedsActor = false;
@@ -1280,8 +1393,8 @@ export class GitHubPoller {
     for (const item of stage2BaselineEntries) {
       mergeDetailBatchItem(
         detailItemsByKey,
-        gitHubTargetKey(item.entry.github.target),
-        item.entry.github.target,
+        gitHubTargetKey(item.entry.target),
+        item.entry.target,
         item.options,
       );
     }
@@ -1327,7 +1440,7 @@ export class GitHubPoller {
         : null);
 
     await runBounded(stage2SnoozeTasks, STARTUP_CONCURRENCY, async (task) => {
-      if (this.ctx.isDisposed()) return;
+      if (this.ctx.isDisposed() || resolvedWorkspaceIds.has(task.workspaceId)) return;
       const detail = detailBatch.snapshots.get(task.targetKey) ?? null;
       const errorMessage = detail
         ? null
@@ -1337,30 +1450,43 @@ export class GitHubPoller {
       const ws = this.ctx.workspaces.get(task.workspaceId);
       const cwd = ws ? (ws.projectRootPath || ws.workspaceDirectory) : null;
       const selfEmail = cwd ? (resolvedEmails.get(cwd) ?? null) : null;
-      await this.applyStage2SnoozeOutcome(
+      const resolved = await this.applyStage2SnoozeOutcome(
         task.workspaceId,
         false,
+        task.target,
+        task.isMultiTarget,
         detail,
         errorMessage,
         effectiveSelfLogin,
         selfEmail,
       );
+      if (resolved) {
+        resolvedWorkspaceIds.add(task.workspaceId);
+      }
     });
   }
 
   private async applyStage2SnoozeOutcome(
     workspaceId: string,
     clearRequest: boolean,
+    target: GitHubTarget,
+    isMultiTarget: boolean,
     detail: TargetDetailSnapshot | null,
     error: string | null,
     selfLogin: string | null,
     selfEmail: string | null,
-  ): Promise<void> {
-    if (this.ctx.isDisposed()) return;
+  ): Promise<boolean> {
+    if (this.ctx.isDisposed()) return false;
     const workspace = this.ctx.workspaces.get(workspaceId);
-    if (!workspace) return;
+    if (!workspace) return false;
     const snooze = readWorkspaceSnooze(workspace.metadata);
-    if (!snooze?.github) return;
+    if (!snooze?.github) return false;
+
+    const targetId = gitHubTargetIdentity(target);
+    const watch = getGitHubSnoozeWatches(snooze.github).find(
+      (item) => gitHubTargetIdentity(item.target) === targetId,
+    );
+    if (!watch?.baseline) return false;
 
     if (!detail) {
       await this.ctx.safeSetMetadata(workspaceId, {
@@ -1374,10 +1500,9 @@ export class GitHubPoller {
           },
         } satisfies WorkspaceSnooze,
       });
-      return;
+      return false;
     }
 
-    const target = snooze.github.target;
     const selfEmails = selfEmail ? new Set([selfEmail]) : undefined;
     const nowIso = new Date().toISOString();
 
@@ -1392,20 +1517,22 @@ export class GitHubPoller {
       }
     }
 
+    const singleGithub = createSingleTargetSnoozeView(snooze.github, watch);
     const outcome = evaluateGitHubActivity({
       snooze,
-      github: snooze.github,
+      github: singleGithub,
       state: latestState,
       detail,
       selfLogin,
       selfEmails,
       settings: this.ctx.getSettings(),
       nowIso,
+      isMultiTarget,
     });
 
     if (outcome.kind === "wake") {
       await this.ctx.wakeWorkspace(workspaceId, latestState, outcome.woke, manualPrPatch);
-      return;
+      return true;
     }
 
     if (outcome.kind === "auto_settle") {
@@ -1416,7 +1543,7 @@ export class GitHubPoller {
         Boolean(latestWorkspace.pinnedAt),
         manualPrPatch,
       );
-      return;
+      return true;
     }
 
     if (clearRequest || snooze.github.status === "error" || manualPrPatch) {
@@ -1434,5 +1561,6 @@ export class GitHubPoller {
       }
       await this.ctx.safeSetMetadata(workspaceId, patch);
     }
+    return false;
   }
 }

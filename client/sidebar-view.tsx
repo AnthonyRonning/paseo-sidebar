@@ -22,6 +22,7 @@ import {
   readWorkspacePr,
   readWorkspaceSnooze,
   resolveEffectiveGitHubTarget,
+  resolveEffectiveGitHubTargets,
   type WorkspaceSidebarState,
 } from "../shared/metadata";
 import { ensureMonitorRpc } from "../shared/rpc";
@@ -838,9 +839,9 @@ function SnoozeModalHost({
 }) {
   const snapshot = useWorkspace(target.ref);
   const state = snapshot ? readSidebarState(snapshot.metadata) : DEFAULT_SIDEBAR_STATE;
-  const detectedTarget = snapshot
-    ? resolveEffectiveGitHubTarget(state, readWorkspacePr(snapshot.metadata))
-    : null;
+  const pr = snapshot ? readWorkspacePr(snapshot.metadata) : null;
+  const detectedTarget = snapshot ? resolveEffectiveGitHubTarget(state, pr) : null;
+  const detectedTargets = snapshot ? resolveEffectiveGitHubTargets(state, pr) : [];
 
   return (
     <SnoozeModal
@@ -853,6 +854,7 @@ function SnoozeModalHost({
       compact={compact}
       workspaceTitle={snapshot ? (snapshot.title ?? snapshot.name) : ""}
       detectedTarget={detectedTarget}
+      detectedTargets={detectedTargets}
       defaultTriggers={hostValues.defaultTriggers}
       theme={theme}
       onSnoozeTime={async (snoozedUntil) => {
@@ -909,6 +911,7 @@ function WorkspaceMenuModalHost({
   const snooze = snapshot ? readWorkspaceSnooze(snapshot.metadata) : null;
   const pr = snapshot ? readWorkspacePr(snapshot.metadata) : null;
   const detectedTarget = snapshot ? resolveEffectiveGitHubTarget(state, pr) : null;
+  const detectedTargets = snapshot ? resolveEffectiveGitHubTargets(state, pr) : [];
   const menuIndex = canReorderSection
     ? sectionRefs.findIndex((ref) => ref.key === target.ref.key)
     : -1;
@@ -950,6 +953,7 @@ function WorkspaceMenuModalHost({
         snooze={snooze}
         pr={pr}
         detectedTarget={detectedTarget}
+        detectedTargets={detectedTargets}
         theme={theme}
         onTogglePin={() => {
           if (!snapshot) return;
@@ -1001,17 +1005,21 @@ function WorkspaceMenuModalHost({
         }}
         onSnoozeGitHubQuick={() => {
           if (!snapshot) return;
-          if (!detectedTarget) {
+          if (detectedTargets.length === 0) {
             onOpenSnooze(snapshot.ref, "custom-github");
             return;
           }
           void runAction(() =>
             snoozeWorkspaceGitHub(paseo, snapshot.ref, state, {
-              target: detectedTarget,
+              target: detectedTargets[0]!,
+              targets: detectedTargets,
               triggers: hostValues.defaultTriggers,
               fallbackUntil: null,
             }),
           );
+        }}
+        onOpenCustomGitHubSnooze={() => {
+          if (snapshot) onOpenSnooze(snapshot.ref, "custom-github");
         }}
         onSnoozeTimePreset={(snoozedUntil) => {
           if (!snapshot) return;

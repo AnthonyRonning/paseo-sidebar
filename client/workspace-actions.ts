@@ -1,5 +1,6 @@
 import type { PluginPaseoApi, WorkspaceRef } from "@getpaseo/plugin/client";
 import {
+  dedupeGitHubTargets,
   PR_META_KEY,
   SNOOZE_META_KEY,
   STATE_META_KEY,
@@ -69,20 +70,29 @@ export async function snoozeWorkspaceGitHub(
   previousState: WorkspaceSidebarState,
   options: {
     readonly target: GitHubTarget;
+    readonly targets?: ReadonlyArray<GitHubTarget>;
     readonly triggers: GitHubTriggers;
     readonly fallbackUntil: string | null;
     readonly saveTargetOverride?: boolean;
   },
 ): Promise<void> {
   const nowIso = new Date().toISOString();
+  const normalizedTargets = dedupeGitHubTargets(
+    options.targets && options.targets.length > 0 ? options.targets : [options.target],
+  );
+  const primaryTarget = normalizedTargets[0] ?? options.target;
+  const isMultiTarget = normalizedTargets.length > 1;
   const nextSnooze: WorkspaceSnooze = {
     mode: options.fallbackUntil ? "github+time" : "github",
     snoozedAt: nowIso,
     snoozedUntil: options.fallbackUntil,
     github: {
-      target: options.target,
+      target: primaryTarget,
       triggers: options.triggers,
       baseline: null,
+      ...(isMultiTarget
+        ? { targets: normalizedTargets.map((target) => ({ target, baseline: null })) }
+        : {}),
       status: "pending_baseline",
       checkRequestedAt: null,
       lastError: null,
@@ -96,7 +106,8 @@ export async function snoozeWorkspaceGitHub(
     woke: null,
     hidden: false,
     hiddenAt: null,
-    githubTarget: options.saveTargetOverride ? options.target : previousState.githubTarget,
+    githubTarget: options.saveTargetOverride ? primaryTarget : previousState.githubTarget,
+    githubTargets: isMultiTarget ? normalizedTargets : null,
   };
   await writeMeta(paseo, ref, {
     [SNOOZE_META_KEY]: nextSnooze,

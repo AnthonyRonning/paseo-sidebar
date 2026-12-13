@@ -3,6 +3,8 @@ import type {
   PluginNotifications,
 } from "@getpaseo/plugin/server";
 import {
+  getGitHubSnoozeWatches,
+  hasPendingGitHubBaselines,
   ICON_META_KEY,
   PR_META_KEY,
   prSummariesEqual,
@@ -358,7 +360,10 @@ export class WorkspaceMonitor {
       void this.clearSnoozeOnResume(workspace.id);
     } else if (!snooze || !snooze.github) {
       this.githubPoller.clearSnoozeTracking(workspace.id);
-    } else if (snooze.github.status === "pending_baseline" && !snooze.github.baseline) {
+    } else if (
+      snooze.github.status === "pending_baseline" &&
+      hasPendingGitHubBaselines(snooze.github)
+    ) {
       void this.githubPoller.captureBaselineForWorkspace(workspace.id);
     } else if (!this.githubPoller.handleRuntimePrFastPath(workspace, state, snooze)) {
       this.githubPoller.handleCheckRequestIfNew(workspace.id, snooze.github.checkRequestedAt);
@@ -459,14 +464,18 @@ export class WorkspaceMonitor {
       } else if (
         snooze?.github &&
         snooze.github.status === "pending_baseline" &&
-        !snooze.github.baseline
+        hasPendingGitHubBaselines(snooze.github)
       ) {
         pendingBaselineIds.push(workspace.id);
         pendingBaselineSameManualPr =
           state.githubTarget?.kind === "pr" &&
-          snooze.github.target.kind === "pr" &&
-          snooze.github.target.url === state.githubTarget.url &&
-          snooze.github.target.number === state.githubTarget.number;
+          getGitHubSnoozeWatches(snooze.github).some(
+            (watch) =>
+              watch.baseline === null &&
+              watch.target.kind === "pr" &&
+              watch.target.url === state.githubTarget!.url &&
+              watch.target.number === state.githubTarget!.number,
+          );
       }
 
       const matchesRuntimePr =
@@ -586,10 +595,14 @@ export class WorkspaceMonitor {
         const snooze = readWorkspaceSnooze(workspace.metadata);
         const pendingBaselineOnSamePr =
           snooze?.github?.status === "pending_baseline" &&
-          !snooze.github.baseline &&
-          snooze.github.target.kind === "pr" &&
-          snooze.github.target.url === target.url &&
-          snooze.github.target.number === target.number;
+          hasPendingGitHubBaselines(snooze.github) &&
+          getGitHubSnoozeWatches(snooze.github).some(
+            (watch) =>
+              watch.baseline === null &&
+              watch.target.kind === "pr" &&
+              watch.target.url === target.url &&
+              watch.target.number === target.number,
+          );
         if (!pendingBaselineOnSamePr) {
           await this.githubPoller.refreshManualPrs([workspace]);
         }

@@ -117,3 +117,33 @@ export function parseGitHubRemoteUrl(remoteUrl: string): ParsedGitHubRemote | nu
 export function formatGitHubTargetShort(target: Pick<ParsedGitHubTarget, "kind" | "number">): string {
   return target.kind === "pr" ? `PR #${target.number}` : `Issue #${target.number}`;
 }
+
+/**
+ * Parse one or more GitHub PR/issue URLs separated by newlines, whitespace, or commas.
+ * Deduplicates normalized targets while preserving order and reports any unparseable tokens.
+ */
+export function parseGitHubUrls(input: string): {
+  readonly targets: ParsedGitHubTarget[];
+  readonly invalid: string[];
+} {
+  const tokens = input
+    .split(/[\s,]+/)
+    .map((token) => token.trim())
+    .filter((token) => token.length > 0);
+  const targets: ParsedGitHubTarget[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    const parsed = parseGitHubUrl(token);
+    if (!parsed) {
+      invalid.push(token);
+      continue;
+    }
+    const key = `${parsed.kind}:${parsed.host}:${parsed.owner}/${parsed.repo}#${parsed.number}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      targets.push(parsed);
+    }
+  }
+  return { targets, invalid };
+}

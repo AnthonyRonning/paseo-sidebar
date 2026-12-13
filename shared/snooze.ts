@@ -1,5 +1,5 @@
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
-import type { WorkspaceSnooze } from "./metadata";
+import { getGitHubSnoozeWatches, type WorkspaceSnooze } from "./metadata";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -235,7 +235,13 @@ export function formatSnoozeBadge(snooze: WorkspaceSnooze, nowMs: number): strin
   if (snooze.mode === "time") {
     return timePart ?? "now";
   }
-  const ghPart = snooze.github?.target ? `#${snooze.github.target.number}` : "GH";
+  const watches = snooze.github ? getGitHubSnoozeWatches(snooze.github) : [];
+  const ghPart =
+    watches.length > 1
+      ? `#${watches[0]!.target.number} +${watches.length - 1}`
+      : watches.length === 1
+        ? `#${watches[0]!.target.number}`
+        : "GH";
   return timePart ? `${ghPart} · ${timePart}` : ghPart;
 }
 

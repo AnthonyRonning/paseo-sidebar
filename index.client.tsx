@@ -3,7 +3,7 @@ import {
   DEFAULT_GITHUB_TRIGGERS,
   readSidebarState,
   readWorkspacePr,
-  resolveEffectiveGitHubTarget,
+  resolveEffectiveGitHubTargets,
 } from "./shared/metadata";
 import {
   createInboxSidebarSettingsScreen,
@@ -79,14 +79,15 @@ export default function contribute(client: PluginClientContext) {
     async onSelect({ paseo, workspace }) {
       const state = readSidebarState(workspace.metadata);
       const pr = readWorkspacePr(workspace.metadata);
-      const target = resolveEffectiveGitHubTarget(state, pr);
-      if (!target) {
+      const targets = resolveEffectiveGitHubTargets(state, pr);
+      if (targets.length === 0) {
         throw new Error(
           "No PR or issue linked to this workspace yet. Link a GitHub URL from the sidebar menu first.",
         );
       }
       await snoozeWorkspaceGitHub(paseo, workspace.ref, state, {
-        target,
+        target: targets[0]!,
+        targets,
         triggers: DEFAULT_GITHUB_TRIGGERS,
         fallbackUntil: null,
       });
