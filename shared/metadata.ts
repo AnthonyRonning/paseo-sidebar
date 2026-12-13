@@ -81,6 +81,7 @@ export interface WorkspaceSidebarState {
   activeOrderKey: string | null;
   woke: WokeInfo | null;
   githubTarget: GitHubTarget | null;
+  githubTargets?: GitHubTarget[] | null;
   regenerateTitleRequestedAt: string | null;
   regenerateTitleError: string | null;
 }
@@ -100,14 +101,22 @@ export const DEFAULT_SIDEBAR_STATE: WorkspaceSidebarState = {
   activeOrderKey: null,
   woke: null,
   githubTarget: null,
+  githubTargets: null,
   regenerateTitleRequestedAt: null,
   regenerateTitleError: null,
 };
+
+export interface GitHubWatchedTarget {
+  target: GitHubTarget;
+  baseline: GitHubBaseline | null;
+}
 
 export interface GitHubSnooze {
   target: GitHubTarget;
   triggers: GitHubTriggers;
   baseline: GitHubBaseline | null;
+  /** Optional full watch list when snoozing on multiple PRs/issues (includes primary target at index 0). */
+  targets?: GitHubWatchedTarget[] | null;
   status: "pending_baseline" | "watching" | "error";
   checkRequestedAt: string | null;
   lastError: string | null;
@@ -267,6 +276,115 @@ function parseWokeInfoFast(raw: unknown): WokeInfo | null {
   };
 }
 
+function parseGitHubTargetListFast(raw: unknown): GitHubTarget[] | null {
+  if (!Array.isArray(raw)) return null;
+  const targets: GitHubTarget[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const parsed = parseGitHubTargetFast(item);
+    if (!parsed) return null;
+    const key = gitHubTargetIdentity(parsed);
+    if (!seen.has(key)) {
+      seen.add(key);
+      targets.push(parsed);
+    }
+  }
+  return targets;
+}
+
+function parseGitHubWatchedTargetListFast(raw: unknown): GitHubWatchedTarget[] | null {
+  if (!Array.isArray(raw)) return null;
+  const watches: GitHubWatchedTarget[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const obj = asRecord(item);
+    if (!obj) return null;
+    const target = parseGitHubTargetFast(obj.target);
+    if (!target) return null;
+    const baseline =
+      obj.baseline === undefined || obj.baseline === null
+        ? null
+        : parseGitHubBaselineFast(obj.baseline);
+    if (obj.baseline !== undefined && obj.baseline !== null && baseline === null) {
+      return null;
+    }
+    const key = gitHubTargetIdentity(target);
+    if (!seen.has(key)) {
+      seen.add(key);
+      watches.push({ target, baseline });
+    }
+  }
+  return watches.length > 0 ? watches : null;
+}
+
+export function gitHubTargetIdentity(target: GitHubTarget): string {
+  return `${target.kind}:${target.host.toLowerCase()}:${target.owner.toLowerCase()}/${target.repo.toLowerCase()}#${target.number}`;
+}
+
+export function dedupeGitHubTargets(targets: ReadonlyArray<GitHubTarget>): GitHubTarget[] {
+  const result: GitHubTarget[] = [];
+  const seen = new Set<string>();
+  for (const target of targets) {
+    const key = gitHubTargetIdentity(target);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(target);
+    }
+  }
+  return result;
+}
+
+export function getGitHubSnoozeWatches(github: GitHubSnooze): readonly GitHubWatchedTarget[] {
+  if (github.targets && github.targets.length > 0) {
+    return github.targets;
+  }
+  return [{ target: github.target, baseline: github.baseline }];
+}
+
+export function hasPendingGitHubBaselines(github: GitHubSnooze): boolean {
+  return getGitHubSnoozeWatches(github).some((watch) => watch.baseline === null);
+}
+
+export function createSingleTargetSnoozeView(
+  github: GitHubSnooze,
+  watch: GitHubWatchedTarget,
+): GitHubSnooze {
+  return {
+    ...github,
+    target: watch.target,
+    baseline: watch.baseline,
+    targets: null,
+  };
+}
+
+export function withUpdatedGitHubWatchBaselines(
+  github: GitHubSnooze,
+  updatesByIdentity: ReadonlyMap<string, GitHubBaseline>,
+  options?: {
+    readonly status?: GitHubSnooze["status"];
+    readonly lastError?: string | null;
+  },
+): GitHubSnooze {
+  const currentWatches = getGitHubSnoozeWatches(github);
+  const nextWatches: GitHubWatchedTarget[] = currentWatches.map((watch) => {
+    const updated = updatesByIdentity.get(gitHubTargetIdentity(watch.target));
+    return updated ? { target: watch.target, baseline: updated } : watch;
+  });
+  const primary = nextWatches[0]!;
+  const allReady = nextWatches.every((watch) => watch.baseline !== null);
+  const nextStatus =
+    options?.status ?? (allReady ? "watching" : github.status === "error" ? "error" : "pending_baseline");
+  const nextLastError = options?.lastError !== undefined ? options.lastError : allReady ? null : github.lastError;
+  return {
+    ...github,
+    target: primary.target,
+    baseline: primary.baseline,
+    ...(nextWatches.length > 1 ? { targets: nextWatches } : {}),
+    status: nextStatus,
+    lastError: nextLastError,
+  };
+}
+
 const stateParseCache = new WeakMap<object, WorkspaceSidebarState>();
 const snoozeParseCache = new WeakMap<object, WorkspaceSnooze | null>();
 const prParseCache = new WeakMap<object, WorkspacePrSummary | null>();
@@ -314,10 +432,16 @@ export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
       obj.githubTarget === undefined || obj.githubTarget === null
         ? null
         : parseGitHubTargetFast(obj.githubTarget);
+    const githubTargets =
+      obj.githubTargets === undefined || obj.githubTargets === null
+        ? null
+        : parseGitHubTargetListFast(obj.githubTargets);
     const wokeValid = obj.woke === undefined || obj.woke === null || woke !== null;
     const targetValid =
       obj.githubTarget === undefined || obj.githubTarget === null || githubTarget !== null;
-    if (wokeValid && targetValid) {
+    const targetsValid =
+      obj.githubTargets === undefined || obj.githubTargets === null || githubTargets !== null;
+    if (wokeValid && targetValid && targetsValid) {
       result = {
         settled,
         settledAt,
@@ -333,6 +457,7 @@ export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
         activeOrderKey,
         woke,
         githubTarget,
+        githubTargets: githubTargets && githubTargets.length > 0 ? githubTargets : null,
         regenerateTitleRequestedAt,
         regenerateTitleError,
       };
@@ -378,14 +503,22 @@ export function parseWorkspaceSnoozeValue(raw: unknown): WorkspaceSnooze | null 
         !ghObj || ghObj.baseline === undefined || ghObj.baseline === null
           ? null
           : parseGitHubBaselineFast(ghObj.baseline);
+      const targets =
+        !ghObj || ghObj.targets === undefined || ghObj.targets === null
+          ? null
+          : parseGitHubWatchedTargetListFast(ghObj.targets);
       const baselineValid =
         ghObj !== null &&
         (ghObj.baseline === undefined || ghObj.baseline === null || baseline !== null);
+      const targetsValid =
+        ghObj !== null &&
+        (ghObj.targets === undefined || ghObj.targets === null || targets !== null);
       if (
         ghObj &&
         target &&
         triggers &&
         baselineValid &&
+        targetsValid &&
         VALID_GITHUB_STATUSES.has(status as GitHubSnooze["status"]) &&
         checkRequestedAt !== undefined &&
         lastError !== undefined
@@ -398,6 +531,7 @@ export function parseWorkspaceSnoozeValue(raw: unknown): WorkspaceSnooze | null 
             target,
             triggers,
             baseline,
+            ...(targets ? { targets } : {}),
             status: status as GitHubSnooze["status"],
             checkRequestedAt,
             lastError,
@@ -502,6 +636,7 @@ export function resolveEffectiveGitHubTarget(
   pr: WorkspacePrSummary | null,
 ): GitHubTarget | null {
   if (state.githubTarget) return state.githubTarget;
+  if (state.githubTargets && state.githubTargets.length > 0) return state.githubTargets[0]!;
   if (!pr) return null;
   const fromUrl = parseGitHubUrl(pr.url);
   if (fromUrl) return fromUrl;
@@ -516,6 +651,25 @@ export function resolveEffectiveGitHubTarget(
     };
   }
   return null;
+}
+
+/**
+ * Resolve all known GitHub targets for a workspace (saved multi-target list,
+ * manual override, or auto-detected branch PR), deduplicated in display order.
+ */
+export function resolveEffectiveGitHubTargets(
+  state: WorkspaceSidebarState,
+  pr: WorkspacePrSummary | null,
+): GitHubTarget[] {
+  const candidates: GitHubTarget[] = [];
+  if (state.githubTargets && state.githubTargets.length > 0) {
+    candidates.push(...state.githubTargets);
+  }
+  const primary = resolveEffectiveGitHubTarget(state, pr);
+  if (primary) {
+    candidates.push(primary);
+  }
+  return dedupeGitHubTargets(candidates);
 }
 
 export function formatTriggersSummary(triggers: GitHubTriggers): string {

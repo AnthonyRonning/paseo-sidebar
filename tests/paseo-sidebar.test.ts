@@ -18,10 +18,12 @@ import {
   normalizeGitHubHost,
   parseGitHubRemoteUrl,
   parseGitHubUrl,
+  parseGitHubUrls,
 } from "../shared/github-url";
 import {
   DEFAULT_GITHUB_TRIGGERS,
   DEFAULT_SIDEBAR_STATE,
+  getGitHubSnoozeWatches,
   ICON_META_KEY,
   parseSidebarStateValue,
   parseWorkspacePrValue,
@@ -29,6 +31,7 @@ import {
   prSummariesEqual,
   readSidebarState,
   readWorkspaceSnooze,
+  resolveEffectiveGitHubTargets,
   SNOOZE_META_KEY,
   STATE_META_KEY,
   type GitHubSnooze,
@@ -4607,5 +4610,328 @@ describe("Opt-in triage shelves & sticky Review mode", () => {
       nowMs,
     });
     expect(decision.shouldSettle).toBe(false);
+  });
+});
+
+describe("Multi-PR / multi-issue GitHub snooze", () => {
+  it("parses and deduplicates multiple GitHub URLs and formats compact multi-target badges", () => {
+    const parsed = parseGitHubUrls(
+      "https://github.com/org/repo/pull/101, https://github.com/org/repo/pull/102\nhttps://github.com/org/repo/pull/101 https://github.com/org/other/issues/55",
+    );
+    expect(parsed.invalid).toEqual([]);
+    expect(parsed.targets.map((t) => `${t.kind}:${t.owner}/${t.repo}#${t.number}`)).toEqual([
+      "pr:org/repo#101",
+      "pr:org/repo#102",
+      "issue:org/other#55",
+    ]);
+
+    const withInvalid = parseGitHubUrls(
+      "https://github.com/org/repo/pull/101 not-a-url",
+    );
+    expect(withInvalid.targets).toHaveLength(1);
+    expect(withInvalid.invalid).toEqual(["not-a-url"]);
+
+    const multiSnooze: WorkspaceSnooze = {
+      mode: "github",
+      snoozedAt: "2026-12-10T10:00:00.000Z",
+      snoozedUntil: null,
+      github: {
+        target: parsed.targets[0]!,
+        targets: parsed.targets.map((target) => ({ target, baseline: null })),
+        triggers: DEFAULT_GITHUB_TRIGGERS,
+        baseline: null,
+        status: "pending_baseline",
+        checkRequestedAt: null,
+        lastError: null,
+      },
+    };
+    const roundTripped = readWorkspaceSnooze({ [SNOOZE_META_KEY]: multiSnooze });
+    expect(roundTripped?.github?.targets).toHaveLength(3);
+    expect(getGitHubSnoozeWatches(roundTripped!.github!)).toHaveLength(3);
+    expect(formatSnoozeBadge(roundTripped!, Date.parse("2026-12-10T12:00:00.000Z"))).toBe(
+      "#101 +2",
+    );
+
+    const savedState = readSidebarState({
+      [STATE_META_KEY]: {
+        ...DEFAULT_SIDEBAR_STATE,
+        githubTargets: parsed.targets,
+      },
+    });
+    expect(resolveEffectiveGitHubTargets(savedState, null).map((t) => t.number)).toEqual([
+      101, 102, 55,
+    ]);
+  });
+
+  it("tags multi-target wake summaries with #number and avoids auto-settling when one of multiple PRs merges", () => {
+    const pr1 = parseGitHubUrl("https://github.com/org/repo/pull/101")!;
+    const pr2 = parseGitHubUrl("https://github.com/org/repo/pull/102")!;
+    const baseline = {
+      capturedAt: "2026-12-10T10:00:00.000Z",
+      prState: "OPEN",
+      updatedAt: "2026-12-10T09:50:00.000Z",
+      headSha: "aaa111",
+      lastCommentAt: "2026-12-10T09:50:00.000Z",
+      lastReviewAt: "2026-12-10T09:50:00.000Z",
+      checksState: null,
+    };
+    const github: GitHubSnooze = {
+      target: pr2,
+      triggers: DEFAULT_GITHUB_TRIGGERS,
+      baseline,
+      status: "watching",
+      checkRequestedAt: null,
+      lastError: null,
+    };
+    const snooze: WorkspaceSnooze = {
+      mode: "github",
+      snoozedAt: "2026-12-10T10:00:00.000Z",
+      snoozedUntil: null,
+      github,
+    };
+
+    // Merging PR #102 does not auto-settle a multi-PR snooze when prState trigger is off
+    const mergedOutcome = evaluateGitHubActivity({
+      snooze,
+      github,
+      state: DEFAULT_SIDEBAR_STATE,
+      detail: {
+        target: pr2,
+        state: "MERGED",
+        isDraft: false,
+        updatedAt: "2026-12-10T10:15:00.000Z",
+        headSha: "aaa111",
+        checksState: "passed",
+        reviewDecision: "approved",
+        comments: [],
+        reviews: [],
+        commits: [],
+      },
+      selfLogin: "alice",
+      settings: { ...DEFAULT_HOST_SETTINGS, settleOnPrMerged: true },
+      nowIso: "2026-12-10T10:16:00.000Z",
+      isMultiTarget: true,
+    });
+    expect(mergedOutcome.kind).toBe("noop");
+
+    // Comment on PR #102 wakes with `#102:` prefix and links directly to PR #102
+    const commentOutcome = evaluateGitHubActivity({
+      snooze,
+      github: { ...github, target: pr1 },
+      state: DEFAULT_SIDEBAR_STATE,
+      detail: {
+        target: pr1,
+        state: "OPEN",
+        isDraft: false,
+        updatedAt: "2026-12-10T10:15:00.000Z",
+        headSha: "aaa111",
+        checksState: null,
+        reviewDecision: null,
+        comments: [
+          {
+            createdAt: "2026-12-10T10:15:00.000Z",
+            actor: { login: "bob", email: null, isBot: false },
+            url: "https://github.com/org/repo/pull/101#issuecomment-9",
+          },
+        ],
+        reviews: [],
+        commits: [],
+      },
+      selfLogin: "alice",
+      settings: DEFAULT_HOST_SETTINGS,
+      nowIso: "2026-12-10T10:16:00.000Z",
+      isMultiTarget: true,
+    });
+    expect(commentOutcome.kind).toBe("wake");
+    if (commentOutcome.kind === "wake") {
+      expect(commentOutcome.woke.summary).toBe("#101: Comment from @bob");
+      expect(commentOutcome.woke.url).toBe("https://github.com/org/repo/pull/101#issuecomment-9");
+    }
+  });
+
+  it("polls multiple PRs in a single snoozed workspace and wakes when any of them has activity", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+      const pr1 = parseGitHubUrl("https://github.com/org/repo/pull/201")!;
+      const pr2 = parseGitHubUrl("https://github.com/org/repo/pull/202")!;
+      const ws = {
+        id: "ws-multi",
+        name: "multi-pr",
+        title: "Review multiple PRs",
+        projectId: "proj-1",
+        projectKind: "git" as const,
+        projectRootPath: "/tmp/repo",
+        workspaceDirectory: "/tmp/repo",
+        background: false,
+        archivingAt: null,
+        pinnedAt: null,
+        createdAt: "2026-12-10T10:00:00.000Z",
+        status: "done" as const,
+        statusEnteredAt: "2026-12-10T11:00:00.000Z",
+        lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+        activityAt: "2026-12-10T11:00:00.000Z",
+        metadata: {
+          [STATE_META_KEY]: {
+            ...DEFAULT_SIDEBAR_STATE,
+            githubTargets: [pr1, pr2],
+          },
+          [SNOOZE_META_KEY]: {
+            mode: "github",
+            snoozedAt: "2026-12-10T11:55:00.000Z",
+            snoozedUntil: null,
+            github: {
+              target: pr1,
+              targets: [
+                { target: pr1, baseline: null },
+                { target: pr2, baseline: null },
+              ],
+              triggers: DEFAULT_GITHUB_TRIGGERS,
+              baseline: null,
+              status: "pending_baseline",
+              checkRequestedAt: null,
+              lastError: null,
+            },
+          } satisfies WorkspaceSnooze,
+        } as Record<string, unknown>,
+      };
+
+      let pollStep = 0;
+      globalThis.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        const q = body.query ?? "";
+        if (q.includes("d0:")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                viewer: { login: "alice" },
+                r0: {
+                  d0: {
+                    state: "OPEN",
+                    isDraft: false,
+                    updatedAt: "2026-12-10T12:01:00.000Z",
+                    mergedAt: null,
+                    closedAt: null,
+                    headRefOid: "sha-202",
+                    headRefName: "feat/202",
+                    baseRefName: "main",
+                    reviewDecision: null,
+                    comments: {
+                      nodes: [
+                        {
+                          id: "c_carol",
+                          createdAt: "2026-12-10T12:01:00.000Z",
+                          url: "https://github.com/org/repo/pull/202#issuecomment-5",
+                          author: { login: "carol", __typename: "User" },
+                        },
+                      ],
+                    },
+                    reviews: { nodes: [] },
+                    reviewThreads: { nodes: [] },
+                    commits: { nodes: [] },
+                  },
+                },
+                rateLimit: { remaining: 4900, resetAt: "2026-12-10T13:00:00.000Z" },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+
+        pollStep += 1;
+        // First probe captures baselines for both PR #201 and PR #202;
+        // Second probe reports a new comment on PR #202 while PR #201 is quiet!
+        const p202Updated =
+          pollStep === 1 ? "2026-12-10T11:50:00.000Z" : "2026-12-10T12:01:00.000Z";
+        const p202Comments = pollStep === 1 ? 0 : 1;
+        return new Response(
+          JSON.stringify({
+            data: {
+              r0: {
+                t0: {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T11:50:00.000Z",
+                  headRefOid: "sha-201",
+                  comments: { totalCount: 0 },
+                  reviews: { totalCount: 0 },
+                  reviewThreads: { totalCount: 0 },
+                },
+                t1: {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: p202Updated,
+                  headRefOid: "sha-202",
+                  comments: { totalCount: p202Comments },
+                  reviews: { totalCount: 0 },
+                  reviewThreads: { totalCount: 0 },
+                },
+              },
+              rateLimit: { remaining: 4900, resetAt: "2026-12-10T13:00:00.000Z" },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const fakePaseo = {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [ws],
+            subscription: { release: async () => {} },
+          })),
+          subscribe: vi.fn(() => () => {}),
+          ref: vi.fn(() => ({
+            setMetadata: vi.fn(async (patch: Record<string, unknown>) => {
+              ws.metadata = { ...ws.metadata, ...patch };
+            }),
+            setPinned: vi.fn(async () => {}),
+          })),
+        },
+        projects: {
+          list: vi.fn(async () => ({ projects: [] })),
+          subscribe: vi.fn(() => () => {}),
+        },
+        agents: {
+          list: vi.fn(async () => ({ entries: [] })),
+        },
+      };
+
+      const authStore = new GitHubAuthStore();
+      vi.spyOn(authStore, "resolveAuthDetailed").mockImplementation(async (host) => ({
+        auth: { host: host.toLowerCase(), token: "ghp_test", source: "pat" },
+        error: null,
+      }));
+      const monitor = new WorkspaceMonitor(
+        fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+        authStore,
+      );
+      monitor.updateSettings({
+        ...DEFAULT_HOST_SETTINGS,
+        githubToken: "ghp_test",
+        githubHost: "github.com",
+        pollIntervalSeconds: 60,
+      });
+
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(50);
+      // Both baselines captured in 1 batched probe!
+      const afterBaseline = readWorkspaceSnooze(ws.metadata);
+      expect(afterBaseline?.github?.status).toBe("watching");
+      expect(afterBaseline?.github?.targets?.every((t) => t.baseline !== null)).toBe(true);
+
+      // Next poll detects activity on PR #202 and wakes the workspace with `#202:` summary!
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(readWorkspaceSnooze(ws.metadata)).toBeNull();
+      const woke = readSidebarState(ws.metadata).woke;
+      expect(woke?.summary).toBe("#202: Comment from @carol");
+      expect(woke?.url).toBe("https://github.com/org/repo/pull/202#issuecomment-5");
+
+      await monitor.stop();
+    } finally {
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
   });
 });

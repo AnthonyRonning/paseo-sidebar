@@ -40,6 +40,7 @@ export function WorkspaceMenuModal({
   snooze,
   pr,
   detectedTarget,
+  detectedTargets,
   theme,
   onTogglePin,
   onMoveToAction,
@@ -47,6 +48,7 @@ export function WorkspaceMenuModal({
   onMoveUp,
   onMoveDown,
   onSnoozeGitHubQuick,
+  onOpenCustomGitHubSnooze,
   onSnoozeTimePreset,
   onOpenCustomSnooze,
   onOpenSnoozeSheet,
@@ -80,6 +82,7 @@ export function WorkspaceMenuModal({
   readonly snooze: WorkspaceSnooze | null;
   readonly pr: WorkspacePrSummary | null;
   readonly detectedTarget: GitHubTarget | null;
+  readonly detectedTargets?: ReadonlyArray<GitHubTarget>;
   readonly theme: PluginTheme;
   readonly onTogglePin: () => void;
   readonly onMoveToAction: () => void;
@@ -87,6 +90,7 @@ export function WorkspaceMenuModal({
   readonly onMoveUp: () => void;
   readonly onMoveDown: () => void;
   readonly onSnoozeGitHubQuick: () => void;
+  readonly onOpenCustomGitHubSnooze?: () => void;
   readonly onSnoozeTimePreset: (snoozedUntil: string) => void;
   readonly onOpenCustomSnooze: () => void;
   readonly onOpenSnoozeSheet: () => void;
@@ -197,9 +201,18 @@ export function WorkspaceMenuModal({
   };
   const closeSubmenu = useCallback(() => setSnoozeSubmenuOpen(false), []);
 
-  const ghSnoozeLabel = detectedTarget
-    ? `Until GitHub activity (#${detectedTarget.number})`
-    : "Until GitHub activity";
+  const effectiveTargets =
+    detectedTargets && detectedTargets.length > 0
+      ? detectedTargets
+      : detectedTarget
+        ? [detectedTarget]
+        : [];
+  const ghSnoozeLabel =
+    effectiveTargets.length > 1
+      ? `Until GitHub activity (#${effectiveTargets[0]!.number} +${effectiveTargets.length - 1})`
+      : effectiveTargets.length === 1
+        ? `Until GitHub activity (#${effectiveTargets[0]!.number})`
+        : "Until GitHub activity";
 
   const regenMs = state.regenerateTitleRequestedAt
     ? Date.parse(state.regenerateTitleRequestedAt)
@@ -508,6 +521,13 @@ export function WorkspaceMenuModal({
                   theme={theme}
                   onPress={runAndClose(onSnoozeGitHubQuick)}
                 />
+                {effectiveTargets.length > 0 && onOpenCustomGitHubSnooze ? (
+                  <SubmenuItem
+                    label="Watch multiple PRs / GitHub options..."
+                    theme={theme}
+                    onPress={runAndClose(onOpenCustomGitHubSnooze)}
+                  />
+                ) : null}
                 {timePresets.map((preset) => (
                   <SubmenuItem
                     key={preset.id}

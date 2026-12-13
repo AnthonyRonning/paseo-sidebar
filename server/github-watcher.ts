@@ -248,12 +248,23 @@ export function hasProbeChanged(
  * Stage-1 fast-path check for CI check state transitions when no comments,
  * reviews, commits, or PR state changes occurred.
  */
+function formatWatchSummary(
+  summary: string,
+  target: GitHubTarget,
+  isMultiTarget?: boolean,
+): string {
+  if (!isMultiTarget) return summary;
+  const tag = `#${target.number}`;
+  return summary.includes(tag) ? summary : `${tag}: ${summary}`;
+}
+
 export function evaluateProbeChecksTransition(input: {
   readonly github: GitHubSnooze;
   readonly probe: TargetProbeSnapshot;
   readonly nowIso: string;
+  readonly isMultiTarget?: boolean;
 }): GitHubActivityOutcome {
-  const { github, probe, nowIso } = input;
+  const { github, probe, nowIso, isMultiTarget } = input;
   const baseline = github.baseline;
   if (
     !baseline ||
@@ -265,12 +276,14 @@ export function evaluateProbeChecksTransition(input: {
     return { kind: "noop" };
   }
   if (probe.checksState === "failed" || probe.checksState === "passed") {
+    const rawSummary =
+      probe.checksState === "failed" ? "CI checks failed" : "All CI checks passed";
     return {
       kind: "wake",
       woke: {
         at: probe.updatedAt ?? nowIso,
         reason: "github_checks",
-        summary: probe.checksState === "failed" ? "CI checks failed" : "All CI checks passed",
+        summary: formatWatchSummary(rawSummary, github.target, isMultiTarget),
         actor: null,
         url: github.target.url,
       },
@@ -313,16 +326,20 @@ export function evaluateTargetStateTransition(input: {
   readonly updatedAt: string | null;
   readonly settings: Pick<SidebarHostValues, "settleOnPrMerged" | "settleOnPrClosed">;
   readonly nowIso: string;
+  readonly isMultiTarget?: boolean;
 }): GitHubActivityOutcome | null {
-  const { github, state, currentState, updatedAt, settings, nowIso } = input;
+  const { github, state, currentState, updatedAt, settings, nowIso, isMultiTarget } = input;
   const baseline = github.baseline;
   if (!baseline || baseline.prState !== "OPEN") return null;
 
   const target: GitHubTarget = github.target;
   if (target.kind === "pr" && currentState !== "OPEN") {
     if (currentState === "MERGED") {
-      if (settings.settleOnPrMerged && !state.autoSettleDisabled) {
+      if (!isMultiTarget && settings.settleOnPrMerged && !state.autoSettleDisabled) {
         return { kind: "auto_settle", reason: "pr_merged" };
+      }
+      if (isMultiTarget && !github.triggers.prState) {
+        return null;
       }
       return {
         kind: "wake",
@@ -336,8 +353,11 @@ export function evaluateTargetStateTransition(input: {
       };
     }
     if (currentState === "CLOSED") {
-      if (settings.settleOnPrClosed && !state.autoSettleDisabled) {
+      if (!isMultiTarget && settings.settleOnPrClosed && !state.autoSettleDisabled) {
         return { kind: "auto_settle", reason: "pr_closed" };
+      }
+      if (isMultiTarget && !github.triggers.prState) {
+        return null;
       }
       return {
         kind: "wake",
@@ -353,6 +373,9 @@ export function evaluateTargetStateTransition(input: {
   }
 
   if (target.kind === "issue" && currentState === "CLOSED") {
+    if (isMultiTarget && !github.triggers.prState) {
+      return null;
+    }
     return {
       kind: "wake",
       woke: {
@@ -382,8 +405,10 @@ export function evaluateGitHubActivity(input: {
   readonly selfEmails?: ReadonlySet<string>;
   readonly settings: SidebarHostValues;
   readonly nowIso: string;
+  readonly isMultiTarget?: boolean;
 }): GitHubActivityOutcome {
-  const { snooze, github, state, detail, selfLogin, selfEmails, settings, nowIso } = input;
+  const { snooze, github, state, detail, selfLogin, selfEmails, settings, nowIso, isMultiTarget } =
+    input;
   const baseline = github.baseline;
   if (!baseline) return { kind: "noop" };
 
@@ -399,6 +424,7 @@ export function evaluateGitHubActivity(input: {
     updatedAt: detail.updatedAt,
     settings,
     nowIso,
+    isMultiTarget,
   });
   if (stateTransition) return stateTransition;
 
@@ -428,7 +454,11 @@ export function evaluateGitHubActivity(input: {
       woke: {
         at: changesReq.submittedAt,
         reason: "github_review",
-        summary: `Changes requested by ${actorHandle(changesReq.actor)}`,
+        summary: formatWatchSummary(
+          `Changes requested by ${actorHandle(changesReq.actor)}`,
+          target,
+          isMultiTarget,
+        ),
         actor: changesReq.actor.login,
         url: changesReq.url ?? target.url,
       },
@@ -442,7 +472,11 @@ export function evaluateGitHubActivity(input: {
       woke: {
         at: approved.submittedAt,
         reason: "github_review",
-        summary: `Approved by ${actorHandle(approved.actor)}`,
+        summary: formatWatchSummary(
+          `Approved by ${actorHandle(approved.actor)}`,
+          target,
+          isMultiTarget,
+        ),
         actor: approved.actor.login,
         url: approved.url ?? target.url,
       },
@@ -460,7 +494,7 @@ export function evaluateGitHubActivity(input: {
       woke: {
         at: latest.createdAt,
         reason: "github_comment",
-        summary,
+        summary: formatWatchSummary(summary, target, isMultiTarget),
         actor: latest.actor.login,
         url: latest.url ?? target.url,
       },
@@ -474,7 +508,11 @@ export function evaluateGitHubActivity(input: {
       woke: {
         at: commentedReview.submittedAt,
         reason: "github_review",
-        summary: `Review from ${actorHandle(commentedReview.actor)}`,
+        summary: formatWatchSummary(
+          `Review from ${actorHandle(commentedReview.actor)}`,
+          target,
+          isMultiTarget,
+        ),
         actor: commentedReview.actor.login,
         url: commentedReview.url ?? target.url,
       },
@@ -499,7 +537,7 @@ export function evaluateGitHubActivity(input: {
         woke: {
           at: latest.committedDate,
           reason: "github_commit",
-          summary,
+          summary: formatWatchSummary(summary, target, isMultiTarget),
           actor: latest.actor.login,
           url: latest.url ?? target.url,
         },
@@ -515,12 +553,14 @@ export function evaluateGitHubActivity(input: {
     detail.checksState !== baseline.checksState
   ) {
     if (detail.checksState === "failed" || detail.checksState === "passed") {
+      const rawSummary =
+        detail.checksState === "failed" ? "CI checks failed" : "All CI checks passed";
       return {
         kind: "wake",
         woke: {
           at: detail.updatedAt ?? nowIso,
           reason: "github_checks",
-          summary: detail.checksState === "failed" ? "CI checks failed" : "All CI checks passed",
+          summary: formatWatchSummary(rawSummary, target, isMultiTarget),
           actor: null,
           url: target.url,
         },

@@ -2,8 +2,13 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Platform, Pressable, Modal as RNModal, Text, View } from "react-native";
-import { parseGitHubUrl } from "../shared/github-url";
-import type { GitHubTarget, GitHubTriggers } from "../shared/metadata";
+import { parseGitHubUrls } from "../shared/github-url";
+import {
+  dedupeGitHubTargets,
+  gitHubTargetIdentity,
+  type GitHubTarget,
+  type GitHubTriggers,
+} from "../shared/metadata";
 import {
   localSnoozeDate,
   localSnoozeTime,
@@ -36,6 +41,7 @@ export function SnoozeModal({
   compact,
   workspaceTitle,
   detectedTarget,
+  detectedTargets,
   defaultTriggers,
   theme,
   onSnoozeTime,
@@ -48,18 +54,28 @@ export function SnoozeModal({
   readonly compact: boolean;
   readonly workspaceTitle: string;
   readonly detectedTarget: GitHubTarget | null;
+  readonly detectedTargets?: ReadonlyArray<GitHubTarget>;
   readonly defaultTriggers: GitHubTriggers;
   readonly theme: PluginTheme;
   readonly onSnoozeTime: (snoozedUntil: string) => Promise<void>;
   readonly onSnoozeGitHub: (input: {
     readonly target: GitHubTarget;
+    readonly targets: ReadonlyArray<GitHubTarget>;
     readonly triggers: GitHubTriggers;
     readonly fallbackUntil: string | null;
     readonly saveTargetOverride: boolean;
   }) => Promise<void>;
 }) {
+  const initialTargets = useMemo(() => {
+    if (detectedTargets && detectedTargets.length > 0) {
+      return dedupeGitHubTargets(detectedTargets);
+    }
+    return detectedTarget ? [detectedTarget] : [];
+  }, [detectedTarget, detectedTargets]);
+
   const [mode, setMode] = useState<ModalMode>("menu");
   const [customTab, setCustomTab] = useState<CustomTab>("time");
+  const [watchedTargets, setWatchedTargets] = useState<GitHubTarget[]>([]);
   const [urlInput, setUrlInput] = useState("");
   const [triggers, setTriggers] = useState<GitHubTriggers>(defaultTriggers);
   const [fallbackId, setFallbackId] = useState<FallbackTimerPresetId>("none");
@@ -70,7 +86,9 @@ export function SnoozeModal({
   const [timeStr, setTimeStr] = useState("09:00");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [measuredHeight, setMeasuredHeight] = useState(220);
+  const [measuredHeight, setMeasuredHeight] = useState(240);
+
+  const initialTargetsSignature = initialTargets.map(gitHubTargetIdentity).join("|");
 
   useEffect(() => {
     if (!open) return;
@@ -86,7 +104,8 @@ export function SnoozeModal({
       setMode("menu");
       setCustomTab("time");
     }
-    setUrlInput(detectedTarget?.url ?? "");
+    setWatchedTargets(initialTargets);
+    setUrlInput("");
     setTriggers(defaultTriggers);
     setFallbackId("none");
     setCustomTimeMode("duration");
@@ -95,7 +114,7 @@ export function SnoozeModal({
     setDateStr(localSnoozeDate(tomorrow));
     setTimeStr(localSnoozeTime(new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 0)));
     setError(null);
-  }, [open, initialMode, detectedTarget?.url, defaultTriggers]);
+  }, [open, initialMode, initialTargetsSignature, defaultTriggers]);
 
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
   const useFloatingMenu =
@@ -116,7 +135,7 @@ export function SnoozeModal({
   );
 
   const handleOneClickGitHub = useCallback(async () => {
-    if (!detectedTarget) {
+    if (initialTargets.length === 0) {
       setMode("custom");
       setCustomTab("github");
       return;
@@ -124,7 +143,8 @@ export function SnoozeModal({
     setPending(true);
     try {
       await onSnoozeGitHub({
-        target: detectedTarget,
+        target: initialTargets[0]!,
+        targets: initialTargets,
         triggers: defaultTriggers,
         fallbackUntil: null,
         saveTargetOverride: false,
@@ -133,13 +153,47 @@ export function SnoozeModal({
     } finally {
       setPending(false);
     }
-  }, [detectedTarget, defaultTriggers, onSnoozeGitHub, onOpenChange]);
+  }, [initialTargets, defaultTriggers, onSnoozeGitHub, onOpenChange]);
+
+  const handleAddUrls = useCallback(() => {
+    const trimmed = urlInput.trim();
+    if (!trimmed) return;
+    const { targets: parsed, invalid } = parseGitHubUrls(trimmed);
+    if (invalid.length > 0) {
+      setError(
+        `Invalid GitHub PR/issue URL: ${invalid[0]} (expected https://github.com/owner/repo/pull/123).`,
+      );
+      return;
+    }
+    if (parsed.length === 0) return;
+    setWatchedTargets((prev) => dedupeGitHubTargets([...prev, ...parsed]));
+    setUrlInput("");
+    setError(null);
+  }, [urlInput]);
+
+  const handleRemoveTarget = useCallback((targetToRemove: GitHubTarget) => {
+    const removeKey = gitHubTargetIdentity(targetToRemove);
+    setWatchedTargets((prev) => prev.filter((item) => gitHubTargetIdentity(item) !== removeKey));
+    setError(null);
+  }, []);
 
   const handleConfirmGitHubCustom = useCallback(async () => {
     const trimmed = urlInput.trim();
-    const target = trimmed ? parseGitHubUrl(trimmed) : detectedTarget;
-    if (!target) {
-      setError("Paste a valid GitHub PR or issue URL (e.g. https://github.com/owner/repo/pull/123).");
+    let finalTargets = watchedTargets;
+    if (trimmed) {
+      const { targets: parsed, invalid } = parseGitHubUrls(trimmed);
+      if (invalid.length > 0) {
+        setError(
+          `Invalid GitHub PR/issue URL: ${invalid[0]} (expected https://github.com/owner/repo/pull/123).`,
+        );
+        return;
+      }
+      finalTargets = dedupeGitHubTargets([...watchedTargets, ...parsed]);
+    }
+    if (finalTargets.length === 0) {
+      setError(
+        "Add at least one valid GitHub PR or issue URL (e.g. https://github.com/owner/repo/pull/123).",
+      );
       return;
     }
     if (
@@ -152,13 +206,17 @@ export function SnoozeModal({
       setError("Select at least one GitHub activity trigger.");
       return;
     }
+    const primary = finalTargets[0]!;
     const fallbackPreset = fallbackPresets.find((p) => p.id === fallbackId);
-    const saveOverride = Boolean(trimmed && (!detectedTarget || target.url !== detectedTarget.url));
+    const saveOverride = Boolean(
+      finalTargets.length === 1 && (!detectedTarget || primary.url !== detectedTarget.url),
+    );
     setError(null);
     setPending(true);
     try {
       await onSnoozeGitHub({
-        target,
+        target: primary,
+        targets: finalTargets,
         triggers,
         fallbackUntil: fallbackPreset?.snoozedUntil ?? null,
         saveTargetOverride: saveOverride,
@@ -169,6 +227,7 @@ export function SnoozeModal({
     }
   }, [
     urlInput,
+    watchedTargets,
     detectedTarget,
     triggers,
     fallbackPresets,
@@ -200,9 +259,12 @@ export function SnoozeModal({
 
   const { colors } = theme;
   const typography = resolveSidebarTypography(theme.fontSize);
-  const ghLabel = detectedTarget
-    ? `Until GitHub activity (#${detectedTarget.number})`
-    : "Until GitHub activity";
+  const ghLabel =
+    initialTargets.length > 1
+      ? `Until GitHub activity (#${initialTargets[0]!.number} +${initialTargets.length - 1})`
+      : initialTargets.length === 1
+        ? `Until GitHub activity (#${initialTargets[0]!.number})`
+        : "Until GitHub activity";
 
   const flatMenuItems = (
     <View style={{ gap: 1 }}>
@@ -212,6 +274,18 @@ export function SnoozeModal({
         theme={theme}
         onPress={handleOneClickGitHub}
       />
+
+      {initialTargets.length > 0 ? (
+        <SnoozeMenuItem
+          label="Watch multiple PRs / GitHub options..."
+          disabled={pending}
+          theme={theme}
+          onPress={() => {
+            setCustomTab("github");
+            setMode("custom");
+          }}
+        />
+      ) : null}
 
       {timePresets.map((preset) => (
         <SnoozeMenuItem
@@ -508,7 +582,7 @@ export function SnoozeModal({
               </View>
             ) : (
               <View style={{ gap: 12 }}>
-                <View style={{ gap: 4 }}>
+                <View style={{ gap: 6 }}>
                   <Text
                     style={{
                       color: colors.foregroundMuted,
@@ -516,29 +590,116 @@ export function SnoozeModal({
                       fontWeight: "600",
                     }}
                   >
-                    GITHUB PR OR ISSUE URL
+                    GITHUB PR OR ISSUE URLS (WAKE ON ANY)
                   </Text>
-                  <TextInput
-                    value={urlInput}
-                    onChangeText={(text) => {
-                      setUrlInput(text);
-                      setError(null);
-                    }}
-                    placeholder="https://github.com/owner/repo/pull/123"
-                    placeholderTextColor={colors.foregroundMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    style={{
-                      color: colors.foreground,
-                      backgroundColor: colors.surface1,
-                      borderColor: colors.border,
-                      borderWidth: 1,
-                      borderRadius: 6,
-                      paddingHorizontal: 10,
-                      paddingVertical: 8,
-                      fontSize: typography.inputSize,
-                    }}
-                  />
+
+                  {watchedTargets.length > 0 ? (
+                    <View style={{ gap: 4 }}>
+                      {watchedTargets.map((target) => {
+                        const key = gitHubTargetIdentity(target);
+                        return (
+                          <View
+                            key={key}
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 8,
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 6,
+                              backgroundColor: colors.surface1,
+                              borderWidth: 1,
+                              borderColor: colors.border,
+                            }}
+                          >
+                            <Icon
+                              name={target.kind === "pr" ? "GitPullRequest" : "CircleDot"}
+                              size={12}
+                              color={colors.statusSuccess}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                flex: 1,
+                                color: colors.foreground,
+                                fontSize: typography.bodySize,
+                              }}
+                            >
+                              {target.owner}/{target.repo}#{target.number}
+                            </Text>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`Remove ${target.owner}/${target.repo}#${target.number}`}
+                              onPress={() => handleRemoveTarget(target)}
+                              hitSlop={4}
+                              style={{ padding: 2 }}
+                            >
+                              <Icon name="X" size={12} color={colors.foregroundMuted} />
+                            </Pressable>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+
+                  <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+                    <TextInput
+                      value={urlInput}
+                      onChangeText={(text) => {
+                        setUrlInput(text);
+                        setError(null);
+                      }}
+                      onSubmitEditing={handleAddUrls}
+                      returnKeyType="done"
+                      placeholder={
+                        watchedTargets.length > 0
+                          ? "Add another PR or issue URL..."
+                          : "https://github.com/owner/repo/pull/123"
+                      }
+                      placeholderTextColor={colors.foregroundMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      style={{
+                        flex: 1,
+                        color: colors.foreground,
+                        backgroundColor: colors.surface1,
+                        borderColor: colors.border,
+                        borderWidth: 1,
+                        borderRadius: 6,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: typography.inputSize,
+                      }}
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Add GitHub URL"
+                      disabled={urlInput.trim().length === 0}
+                      onPress={handleAddUrls}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface2,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        opacity: urlInput.trim().length === 0 ? 0.5 : 1,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: colors.foreground,
+                          fontSize: typography.bodySize,
+                          fontWeight: "600",
+                        }}
+                      >
+                        Add
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: typography.captionSize }}>
+                    Paste one or more PR/issue URLs (space, comma, or newline separated).
+                  </Text>
                 </View>
 
                 <View style={{ gap: 6 }}>
