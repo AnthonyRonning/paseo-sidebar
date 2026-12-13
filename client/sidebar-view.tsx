@@ -44,6 +44,8 @@ import { SnoozeModal, type SnoozeModalInitialMode } from "./snooze-modal";
 import {
   clearWorkspaceWoke,
   hideWorkspace,
+  moveToActionWorkspace,
+  moveToReviewWorkspace,
   moveWorkspaceInSection,
   requestImmediateGitHubCheck,
   requestRegenerateTitle,
@@ -146,6 +148,8 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const layoutValues =
     layoutSettings.status === "ready" ? layoutSettings.values : DEFAULT_LAYOUT_SETTINGS;
   const stableCardDisplay = useStableCardDisplay(layoutValues.cardDisplay);
+  const triageShelves = layoutValues.triageShelves;
+  const stickyReview = layoutValues.stickyReview;
   const hostValues =
     hostSettings.status === "ready" ? hostSettings.values : DEFAULT_HOST_SETTINGS;
 
@@ -169,20 +173,24 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   } | null>(null);
   const [linkTargetRef, setLinkTargetRef] = useState<WorkspaceRef | null>(null);
 
-  // Single unified collection query: computes all 5 shelves + auxiliary groups in 1 pass & 1 subscription.
+  // Single unified collection query: computes all shelves + auxiliary groups in 1 pass & 1 subscription.
   const sidebarQuery = useMemo(
     () =>
       createSidebarWorkspaceQuery({
         nowMs,
         wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
+        triageShelves,
       }),
-    [nowMs, hostValues.wakeOnAgentAttention],
+    [nowMs, hostValues.wakeOnAgentAttention, triageShelves],
   );
   const groups = useWorkspaces(sidebarQuery);
 
   const buckets = useMemo(() => {
     let pinned: readonly WorkspaceRef[] = EMPTY_REFS;
     let active: readonly WorkspaceRef[] = EMPTY_REFS;
+    let action: readonly WorkspaceRef[] = EMPTY_REFS;
+    let review: readonly WorkspaceRef[] = EMPTY_REFS;
+    let running: readonly WorkspaceRef[] = EMPTY_REFS;
     let snoozed: readonly WorkspaceRef[] = EMPTY_REFS;
     let settled: readonly WorkspaceRef[] = EMPTY_REFS;
     let hidden: readonly WorkspaceRef[] = EMPTY_REFS;
@@ -195,6 +203,15 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           break;
         case "active":
           active = group.items;
+          break;
+        case "action":
+          action = group.items;
+          break;
+        case "review":
+          review = group.items;
+          break;
+        case "running":
+          running = group.items;
           break;
         case "snoozed":
           snoozed = group.items;
@@ -213,14 +230,26 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           break;
       }
     }
-    return { pinned, active, snoozed, settled, hidden, timedSnoozes, titleErrors };
+    return {
+      pinned,
+      active,
+      action,
+      review,
+      running,
+      snoozed,
+      settled,
+      hidden,
+      timedSnoozes,
+      titleErrors,
+    };
   }, [groups]);
 
   const soonestTimeSnoozeRef = buckets.timedSnoozes[0] ?? null;
 
-  // Progressive initial mount when Active has more rows than fit in the viewport,
+  // Progressive initial mount when Active/Review has more rows than fit in the viewport,
   // painting the first screenful immediately and mounting off-screen rows right after.
-  const needsMoreActive = buckets.active.length > activeRenderLimit;
+  const primaryBatchSource = triageShelves ? buckets.review : buckets.active;
+  const needsMoreActive = primaryBatchSource.length > activeRenderLimit;
   useEffect(() => {
     if (!needsMoreActive) return;
     const handle = setTimeout(() => {
@@ -229,12 +258,12 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     return () => clearTimeout(handle);
   }, [needsMoreActive, activeRenderLimit]);
 
-  const visibleActive = useMemo(
+  const visiblePrimaryBatch = useMemo(
     () =>
-      buckets.active.length > activeRenderLimit
-        ? buckets.active.slice(0, activeRenderLimit)
-        : buckets.active,
-    [buckets.active, activeRenderLimit],
+      primaryBatchSource.length > activeRenderLimit
+        ? primaryBatchSource.slice(0, activeRenderLimit)
+        : primaryBatchSource,
+    [primaryBatchSource, activeRenderLimit],
   );
 
   const hostLabelsById = useMemo(() => {
@@ -251,6 +280,9 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     const shelves = [
       buckets.pinned,
       buckets.active,
+      buckets.action,
+      buckets.review,
+      buckets.running,
       buckets.snoozed,
       buckets.settled,
       buckets.hidden,
@@ -270,26 +302,32 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const layoutSettingsRef = useRef(layoutSettings);
   layoutSettingsRef.current = layoutSettings;
 
-  const toggleShelf = useCallback((shelf: "snoozed" | "settled" | "hidden") => {
-    const current = layoutSettingsRef.current;
-    if (current.status !== "ready") return;
-    void current.save(
-      {
-        ...current.values,
-        collapsedShelves: {
-          ...current.values.collapsedShelves,
-          [shelf]: !current.values.collapsedShelves[shelf],
+  const toggleShelf = useCallback(
+    (shelf: "action" | "review" | "running" | "snoozed" | "settled" | "hidden") => {
+      const current = layoutSettingsRef.current;
+      if (current.status !== "ready") return;
+      void current.save(
+        {
+          ...current.values,
+          collapsedShelves: {
+            ...current.values.collapsedShelves,
+            [shelf]: !current.values.collapsedShelves[shelf],
+          },
         },
-      },
-      current.revision,
-    );
-  }, []);
+        current.revision,
+      );
+    },
+    [],
+  );
+  const toggleActionShelf = useCallback(() => toggleShelf("action"), [toggleShelf]);
+  const toggleReviewShelf = useCallback(() => toggleShelf("review"), [toggleShelf]);
+  const toggleRunningShelf = useCallback(() => toggleShelf("running"), [toggleShelf]);
   const toggleSnoozedShelf = useCallback(() => toggleShelf("snoozed"), [toggleShelf]);
   const toggleSettledShelf = useCallback(() => toggleShelf("settled"), [toggleShelf]);
   const toggleHiddenShelf = useCallback(() => toggleShelf("hidden"), [toggleShelf]);
 
-  const actionDepsRef = useRef({ paseo, navigation: view.navigation, toast });
-  actionDepsRef.current = { paseo, navigation: view.navigation, toast };
+  const actionDepsRef = useRef({ paseo, navigation: view.navigation, toast, stickyReview });
+  actionDepsRef.current = { paseo, navigation: view.navigation, toast, stickyReview };
 
   const runAction = useCallback(async (fn: () => Promise<void>) => {
     try {
@@ -303,10 +341,18 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const callbacks = useMemo<WorkspaceRowCallbacks>(
     () => ({
       onOpen: (ref, state) => {
-        if (state.woke) {
+        if (state.woke && !actionDepsRef.current.stickyReview) {
           void clearWorkspaceWoke(actionDepsRef.current.paseo, ref, state).catch(() => {});
         }
         actionDepsRef.current.navigation.openWorkspace(ref);
+      },
+      onMoveToAction: (ref, isPinned, state) => {
+        void runAction(() =>
+          moveToActionWorkspace(actionDepsRef.current.paseo, ref, isPinned, state),
+        );
+      },
+      onMoveToReview: (ref, state) => {
+        void runAction(() => moveToReviewWorkspace(actionDepsRef.current.paseo, ref, state));
       },
       onSnooze: (ref, anchor) => setSnoozeTarget({ ref, anchor, initialMode: "menu" }),
       onWake: (ref, state) => {
@@ -334,6 +380,15 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const activeWorkspace = view.active.workspace;
   const activeKey = activeWorkspace?.key ?? null;
 
+  const activeActionRef = activeKey
+    ? (buckets.action.find((ref) => ref.key === activeKey) ?? null)
+    : null;
+  const activeReviewRef = activeKey
+    ? (buckets.review.find((ref) => ref.key === activeKey) ?? null)
+    : null;
+  const activeRunningRef = activeKey
+    ? (buckets.running.find((ref) => ref.key === activeKey) ?? null)
+    : null;
   const activeSnoozedRef = activeKey
     ? (buckets.snoozed.find((ref) => ref.key === activeKey) ?? null)
     : null;
@@ -357,6 +412,11 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   );
   const remainingSettled = Math.max(0, buckets.settled.length - visibleSettled.length);
 
+  const hasBelowPinned = triageShelves
+    ? buckets.action.length > 0 || buckets.review.length > 0 || buckets.running.length > 0
+    : buckets.active.length > 0;
+  const hasPrimaryWorkspaces = buckets.pinned.length > 0 || hasBelowPinned;
+
   const renderRow = (ref: WorkspaceRef, section: SidebarSection) => (
     <WorkspaceRow
       key={ref.key}
@@ -367,6 +427,8 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       theme={stableTheme}
       hostLabel={showHostLabels ? (hostLabelsById.get(ref.hostId) ?? null) : null}
       cardDisplay={stableCardDisplay}
+      triageShelves={triageShelves}
+      stickyReview={stickyReview}
       callbacks={callbacks}
     />
   );
@@ -377,13 +439,15 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       {soonestTimeSnoozeRef ? (
         <SnoozeWakeScheduler reference={soonestTimeSnoozeRef} nowMs={nowMs} onWake={setNowMs} />
       ) : null}
-      {activeWorkspace ? <ActiveWokeClearer reference={activeWorkspace} paseo={paseo} /> : null}
+      {activeWorkspace && !stickyReview ? (
+        <ActiveWokeClearer reference={activeWorkspace} paseo={paseo} />
+      ) : null}
       <TitleErrorToaster refs={buckets.titleErrors} toast={toast} />
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 6 }}>
-        {/* 1. Pinned (no header, subtle bottom divider when followed by Active) */}
+        {/* 1. Pinned (no header, subtle bottom divider when followed by primary shelves) */}
         {buckets.pinned.map((ref) => renderRow(ref, "pinned"))}
-        {buckets.pinned.length > 0 && buckets.active.length > 0 ? (
+        {buckets.pinned.length > 0 && hasBelowPinned ? (
           <View
             style={{
               height: 1,
@@ -394,21 +458,112 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           />
         ) : null}
 
-        {/* 2. Active (the inbox) */}
-        {visibleActive.map((ref) => renderRow(ref, "active"))}
-        {buckets.pinned.length === 0 && buckets.active.length === 0 ? (
-          <Text
-            style={{
-              color: colors.foregroundMuted,
-              fontSize: typography.bodySize,
-              lineHeight: typography.bodyLineHeight,
-              paddingHorizontal: 14,
-              paddingVertical: 14,
-            }}
-          >
-            All clear — no active workspaces.
-          </Text>
-        ) : null}
+        {triageShelves ? (
+          <>
+            {/* 2a. Action (explicitly flagged items needing user action) */}
+            {buckets.action.length > 0 ? (
+              <View style={{ marginTop: buckets.pinned.length > 0 ? 2 : 0 }}>
+                <ShelfHeader
+                  title="Action"
+                  count={buckets.action.length}
+                  collapsed={layoutValues.collapsedShelves.action}
+                  color={colors.foregroundMuted}
+                  theme={stableTheme}
+                  onPress={toggleActionShelf}
+                />
+                {layoutValues.collapsedShelves.action
+                  ? activeActionRef
+                    ? renderRow(activeActionRef, "action")
+                    : null
+                  : buckets.action.map((ref) => renderRow(ref, "action"))}
+              </View>
+            ) : null}
+
+            {/* 2b. Review (finished, woken, needs input, failed, or untriaged workspaces) */}
+            {buckets.review.length > 0 ? (
+              <View
+                style={{
+                  marginTop:
+                    buckets.action.length > 0 ? 8 : buckets.pinned.length > 0 ? 2 : 0,
+                }}
+              >
+                <ShelfHeader
+                  title="Review"
+                  count={buckets.review.length}
+                  collapsed={layoutValues.collapsedShelves.review}
+                  color={colors.foregroundMuted}
+                  theme={stableTheme}
+                  onPress={toggleReviewShelf}
+                />
+                {layoutValues.collapsedShelves.review
+                  ? activeReviewRef
+                    ? renderRow(activeReviewRef, "review")
+                    : null
+                  : visiblePrimaryBatch.map((ref) => renderRow(ref, "review"))}
+              </View>
+            ) : null}
+
+            {/* 2c. Running (actively working or waiting agents) */}
+            {buckets.running.length > 0 ? (
+              <View
+                style={{
+                  marginTop:
+                    buckets.action.length > 0 || buckets.review.length > 0
+                      ? 8
+                      : buckets.pinned.length > 0
+                        ? 2
+                        : 0,
+                }}
+              >
+                <ShelfHeader
+                  title="Running"
+                  count={buckets.running.length}
+                  collapsed={layoutValues.collapsedShelves.running}
+                  color={colors.foregroundMuted}
+                  theme={stableTheme}
+                  onPress={toggleRunningShelf}
+                />
+                {layoutValues.collapsedShelves.running
+                  ? activeRunningRef
+                    ? renderRow(activeRunningRef, "running")
+                    : null
+                  : buckets.running.map((ref) => renderRow(ref, "running"))}
+              </View>
+            ) : null}
+
+            {!hasPrimaryWorkspaces ? (
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: typography.bodySize,
+                  lineHeight: typography.bodyLineHeight,
+                  paddingHorizontal: 14,
+                  paddingVertical: 14,
+                }}
+              >
+                All clear — nothing to review.
+              </Text>
+            ) : null}
+          </>
+        ) : (
+          <>
+            {/* 2. Active (the default inbox) */}
+            {visiblePrimaryBatch.map((ref) => renderRow(ref, "active"))}
+            {!hasPrimaryWorkspaces ? (
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: typography.bodySize,
+                  lineHeight: typography.bodyLineHeight,
+                  paddingHorizontal: 14,
+                  paddingVertical: 14,
+                }}
+              >
+                All clear — no active workspaces.
+              </Text>
+            ) : null}
+          </>
+        )}
 
         {/* 3. Snoozed (collapsible shelf; keeps currently open row visible when collapsed) */}
         {buckets.snoozed.length > 0 ? (
@@ -511,8 +666,13 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
               ? buckets.pinned
               : menuTarget.section === "active"
                 ? buckets.active
-                : EMPTY_REFS
+                : menuTarget.section === "action"
+                  ? buckets.action
+                  : menuTarget.section === "review"
+                    ? buckets.review
+                    : EMPTY_REFS
           }
+          triageShelves={triageShelves}
           compact={view.layout.compact}
           hostValues={hostValues}
           theme={stableTheme}
@@ -710,6 +870,7 @@ function SnoozeModalHost({
 function WorkspaceMenuModalHost({
   target,
   sectionRefs,
+  triageShelves,
   compact,
   hostValues,
   theme,
@@ -726,6 +887,7 @@ function WorkspaceMenuModalHost({
     readonly anchor: MenuAnchorPoint | null;
   };
   readonly sectionRefs: ReadonlyArray<WorkspaceRef>;
+  readonly triageShelves: boolean;
   readonly compact: boolean;
   readonly hostValues: SidebarHostValues;
   readonly theme: PluginTheme;
@@ -737,7 +899,11 @@ function WorkspaceMenuModalHost({
   readonly onOpenLinkModal: (ref: WorkspaceRef) => void;
 }) {
   const snapshot = useWorkspace(target.ref);
-  const canReorderSection = target.section === "pinned" || target.section === "active";
+  const canReorderSection =
+    target.section === "pinned" ||
+    target.section === "active" ||
+    target.section === "action" ||
+    target.section === "review";
 
   const state = snapshot ? readSidebarState(snapshot.metadata) : DEFAULT_SIDEBAR_STATE;
   const snooze = snapshot ? readWorkspaceSnooze(snapshot.metadata) : null;
@@ -776,6 +942,7 @@ function WorkspaceMenuModalHost({
         branch={snapshot?.branch ?? null}
         directory={snapshot?.directory ?? ""}
         section={target.section}
+        triageShelves={triageShelves}
         isPinned={snapshot ? snapshot.pinnedAt !== null : false}
         canMoveUp={canReorderSection && menuIndex > 0}
         canMoveDown={canReorderSection && menuIndex >= 0 && menuIndex < sectionRefs.length - 1}
@@ -790,8 +957,26 @@ function WorkspaceMenuModalHost({
             togglePinWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state),
           );
         }}
+        onMoveToAction={() => {
+          if (!snapshot) return;
+          void runAction(() =>
+            moveToActionWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state),
+          );
+        }}
+        onMoveToReview={() => {
+          if (!snapshot) return;
+          void runAction(() => moveToReviewWorkspace(paseo, snapshot.ref, state));
+        }}
         onMoveUp={() => {
-          if (!snapshot || (target.section !== "pinned" && target.section !== "active")) return;
+          if (
+            !snapshot ||
+            (target.section !== "pinned" &&
+              target.section !== "active" &&
+              target.section !== "action" &&
+              target.section !== "review")
+          ) {
+            return;
+          }
           const reorderSection = target.section;
           void runAction(async () => {
             const items = await loadSectionItems();
@@ -799,7 +984,15 @@ function WorkspaceMenuModalHost({
           });
         }}
         onMoveDown={() => {
-          if (!snapshot || (target.section !== "pinned" && target.section !== "active")) return;
+          if (
+            !snapshot ||
+            (target.section !== "pinned" &&
+              target.section !== "active" &&
+              target.section !== "action" &&
+              target.section !== "review")
+          ) {
+            return;
+          }
           const reorderSection = target.section;
           void runAction(async () => {
             const items = await loadSectionItems();

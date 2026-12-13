@@ -16,7 +16,11 @@ import {
   type WorkspacePrSummary,
   type WorkspaceSidebarState,
 } from "../shared/metadata";
-import { isSettledWorkspaceResumed } from "../shared/sections";
+import {
+  isActionWorkspaceResumed,
+  isSettledWorkspaceResumed,
+  isWokeClearedByActivity,
+} from "../shared/sections";
 import { DEFAULT_HOST_SETTINGS, type SidebarHostValues } from "../shared/settings";
 import { isSnoozedWorkspaceResumed } from "../shared/snooze";
 import { runBounded } from "./async-utils";
@@ -77,6 +81,7 @@ export class WorkspaceMonitor {
   private readonly lastTitleRegenHandled = new Map<string, string>();
   private readonly titleRegenInFlight = new Set<string>();
   private readonly unsettleInFlight = new Set<string>();
+  private readonly resumeStateInFlight = new Set<string>();
   private readonly unsnoozeInFlight = new Set<string>();
   private readonly locallySettledIds = new Set<string>();
   private readonly branchResolver = new BranchPrResolver();
@@ -232,6 +237,11 @@ export class WorkspaceMonitor {
     const state = readSidebarState(workspace.metadata);
     if (state.settled && !state.hidden) {
       void this.unsettleWorkspace(workspaceId, state);
+    } else if ((state.action || state.woke) && !state.hidden) {
+      void this.clearActionOrWokeOnResume(workspaceId, state, {
+        clearAction: state.action,
+        clearWoke: state.woke !== null,
+      });
     }
   }
 
@@ -296,6 +306,20 @@ export class WorkspaceMonitor {
       })
     ) {
       void this.unsettleWorkspace(workspace.id, state);
+    } else {
+      const clearAction = isActionWorkspaceResumed({
+        state,
+        indicator: workspace.status,
+        lastPromptAt: workspace.lastUserMessageAt,
+      });
+      const clearWoke = isWokeClearedByActivity({
+        state,
+        indicator: workspace.status,
+        lastPromptAt: workspace.lastUserMessageAt,
+      });
+      if (clearAction || clearWoke) {
+        void this.clearActionOrWokeOnResume(workspace.id, state, { clearAction, clearWoke });
+      }
     }
 
     if (
@@ -390,6 +414,12 @@ export class WorkspaceMonitor {
     const legacyIconWorkspaceIds: string[] = [];
     const pendingBaselineIds: string[] = [];
     const resumedSettled: Array<{ readonly id: string; readonly state: WorkspaceSidebarState }> = [];
+    const resumedActionOrWoke: Array<{
+      readonly id: string;
+      readonly state: WorkspaceSidebarState;
+      readonly clearAction: boolean;
+      readonly clearWoke: boolean;
+    }> = [];
     const resumedSnoozedIds: string[] = [];
 
     for (const workspace of this.workspaces.values()) {
@@ -407,6 +437,20 @@ export class WorkspaceMonitor {
         })
       ) {
         resumedSettled.push({ id: workspace.id, state });
+      } else {
+        const clearAction = isActionWorkspaceResumed({
+          state,
+          indicator: workspace.status,
+          lastPromptAt: workspace.lastUserMessageAt,
+        });
+        const clearWoke = isWokeClearedByActivity({
+          state,
+          indicator: workspace.status,
+          lastPromptAt: workspace.lastUserMessageAt,
+        });
+        if (clearAction || clearWoke) {
+          resumedActionOrWoke.push({ id: workspace.id, state, clearAction, clearWoke });
+        }
       }
       const snooze = readWorkspaceSnooze(workspace.metadata);
       let pendingBaselineSameManualPr = false;
@@ -456,6 +500,14 @@ export class WorkspaceMonitor {
         if (this.disposed) return;
         await this.unsettleWorkspace(id, state);
       }),
+      runBounded(
+        resumedActionOrWoke,
+        STARTUP_CONCURRENCY,
+        async ({ id, state, clearAction, clearWoke }) => {
+          if (this.disposed) return;
+          await this.clearActionOrWokeOnResume(id, state, { clearAction, clearWoke });
+        },
+      ),
       runBounded(resumedSnoozedIds, STARTUP_CONCURRENCY, async (workspaceId) => {
         if (this.disposed) return;
         await this.clearSnoozeOnResume(workspaceId);
@@ -578,6 +630,12 @@ export class WorkspaceMonitor {
     const workspace = this.workspaces.get(workspaceId);
     const nextState: WorkspaceSidebarState = {
       ...state,
+      settled: false,
+      settledAt: null,
+      settledReason: null,
+      action: false,
+      actionAt: null,
+      actionOrderKey: null,
       woke,
     };
     await this.safeSetMetadata(workspaceId, {
@@ -614,11 +672,42 @@ export class WorkspaceMonitor {
         settledAt: null,
         settledReason: null,
         unsettledAt: new Date().toISOString(),
+        action: false,
+        actionAt: null,
+        actionOrderKey: null,
         activeOrderKey: null,
+        woke: null,
       };
       await this.safeSetMetadata(workspaceId, { [STATE_META_KEY]: nextState });
     } finally {
       this.unsettleInFlight.delete(workspaceId);
+    }
+  }
+
+  private async clearActionOrWokeOnResume(
+    workspaceId: string,
+    state: WorkspaceSidebarState,
+    flags: { readonly clearAction: boolean; readonly clearWoke: boolean },
+  ): Promise<void> {
+    if (this.disposed || this.resumeStateInFlight.has(workspaceId)) return;
+    if (!flags.clearAction && !flags.clearWoke) return;
+    this.resumeStateInFlight.add(workspaceId);
+    try {
+      const nextState: WorkspaceSidebarState = {
+        ...state,
+        ...(flags.clearAction
+          ? {
+              action: false,
+              actionAt: null,
+              actionOrderKey: null,
+              activeOrderKey: null,
+            }
+          : {}),
+        ...(flags.clearWoke ? { woke: null } : {}),
+      };
+      await this.safeSetMetadata(workspaceId, { [STATE_META_KEY]: nextState });
+    } finally {
+      this.resumeStateInFlight.delete(workspaceId);
     }
   }
 
@@ -642,6 +731,9 @@ export class WorkspaceMonitor {
       settled: true,
       settledAt: new Date().toISOString(),
       settledReason: reason,
+      action: false,
+      actionAt: null,
+      actionOrderKey: null,
       pinOrderKey: null,
       activeOrderKey: null,
       woke: null,

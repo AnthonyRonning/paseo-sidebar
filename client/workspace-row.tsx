@@ -82,6 +82,7 @@ export function statusDotColor(
   indicator: WorkspaceIndicator,
   isWoke: boolean,
   colors: PluginTheme["colors"],
+  options?: { readonly stickyReviewDone?: boolean },
 ): string | null {
   switch (indicator) {
     case "needs_input":
@@ -95,7 +96,9 @@ export function statusDotColor(
       return colors.statusSuccess;
     case "done":
     default:
-      return isWoke ? colors.statusWarning : null;
+      if (isWoke) return colors.statusWarning;
+      if (options?.stickyReviewDone) return colors.statusSuccess;
+      return null;
   }
 }
 
@@ -151,6 +154,8 @@ const selectRowData = (workspace: PluginWorkspaceSnapshot) => ({
 
 export interface WorkspaceRowCallbacks {
   readonly onOpen: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
+  readonly onMoveToAction: (ref: WorkspaceRef, isPinned: boolean, state: WorkspaceSidebarState) => void;
+  readonly onMoveToReview: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
   readonly onSnooze: (ref: WorkspaceRef, anchor: MenuAnchorPoint | null) => void;
   readonly onWake: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
   readonly onSettle: (ref: WorkspaceRef, isPinned: boolean, state: WorkspaceSidebarState) => void;
@@ -352,6 +357,8 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   theme,
   hostLabel,
   cardDisplay = DEFAULT_CARD_DISPLAY,
+  triageShelves = false,
+  stickyReview = false,
   callbacks,
 }: {
   readonly reference: WorkspaceRef;
@@ -361,6 +368,8 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   readonly theme: PluginTheme;
   readonly hostLabel: string | null;
   readonly cardDisplay?: CardDisplaySettings;
+  readonly triageShelves?: boolean;
+  readonly stickyReview?: boolean;
   readonly callbacks: WorkspaceRowCallbacks;
 }) {
   const row = useWorkspace(reference, selectRowData);
@@ -378,6 +387,12 @@ export const WorkspaceRow = memo(function WorkspaceRow({
 
   const handleOpen = useCallback(() => {
     if (state) callbacks.onOpen(reference, state);
+  }, [callbacks, reference, state]);
+  const handleMoveToAction = useCallback(() => {
+    if (state) callbacks.onMoveToAction(reference, isPinned, state);
+  }, [callbacks, reference, isPinned, state]);
+  const handleMoveToReview = useCallback(() => {
+    if (state) callbacks.onMoveToReview(reference, state);
   }, [callbacks, reference, state]);
   const handleSnooze = useCallback(
     (event?: unknown) => callbacks.onSnooze(reference, extractPressAnchor(event)),
@@ -442,6 +457,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
       indicator: effectiveIndicator,
       isWoke,
       isSelected,
+      stickyReview,
     });
 
   // Row recession: working & waiting rows fade gently at rest (restoring on hover);
@@ -465,7 +481,8 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     : hovered
       ? highlight.hoverDotRing
       : highlight.idleDotRing;
-  const dotColor = statusDotColor(effectiveIndicator, isWoke, colors);
+  const stickyReviewDone = stickyReview && (section === "review" || section === "active");
+  const dotColor = statusDotColor(effectiveIndicator, isWoke, colors, { stickyReviewDone });
   const isWaitingIndicator = effectiveIndicator === "waiting";
 
   const renderProjectIcon = (variant: "row" | "slim", dimWhenSlim: boolean) => {
@@ -671,7 +688,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
             ? { label: "Failed", textStyle: styles.statusDangerText }
             : isWoke
               ? { label: "Woke", textStyle: styles.statusWarningText }
-              : effectiveIndicator === "attention"
+              : effectiveIndicator === "attention" || stickyReviewDone
                 ? { label: "Done", textStyle: styles.statusSuccessText }
                 : null
     : null;
@@ -943,7 +960,10 @@ export const WorkspaceRow = memo(function WorkspaceRow({
               color: colors.foreground,
               fontSize: typography.titleSize,
               lineHeight: typography.titleLineHeight,
-              fontWeight: isSelected || isWoke || effectiveIndicator === "attention" ? "500" : "400",
+              fontWeight:
+                isSelected || isWoke || effectiveIndicator === "attention" || stickyReviewDone
+                  ? "500"
+                  : "400",
               opacity: isRegeneratingTitle ? 0.55 : shouldRecede && !hovered ? 0.76 : 1,
               flex: 1,
               minWidth: 0,
@@ -955,6 +975,25 @@ export const WorkspaceRow = memo(function WorkspaceRow({
 
         {showQuickActions ? (
           <View style={quickActionsStyle}>
+            {triageShelves ? (
+              section === "action" ? (
+                <ActionIconButton
+                  icon="Inbox"
+                  label={`Move ${row.title} to Review`}
+                  color={colors.foregroundMuted}
+                  hoverBg={colors.surface2}
+                  onPress={handleMoveToReview}
+                />
+              ) : (
+                <ActionIconButton
+                  icon="Flag"
+                  label={`Move ${row.title} to Action`}
+                  color={colors.foregroundMuted}
+                  hoverBg={colors.surface2}
+                  onPress={handleMoveToAction}
+                />
+              )
+            ) : null}
             <ActionIconButton
               icon="BellOff"
               label={`Snooze ${row.title}`}

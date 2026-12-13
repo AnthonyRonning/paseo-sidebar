@@ -153,7 +153,10 @@ export function InboxSidebarSettingsScreen({
       <View style={{ gap: 16 }}>
         {sidebarView ? <SidebarViewActivationSection sidebarView={sidebarView} /> : null}
         {layoutSettings.status === "ready" ? (
-          <CardDisplaySettingsSection layoutSettings={layoutSettings} theme={theme} />
+          <>
+            <TriageSettingsSection layoutSettings={layoutSettings} />
+            <CardDisplaySettingsSection layoutSettings={layoutSettings} theme={theme} />
+          </>
         ) : null}
         {settings.status === "loading" ? (
           <Text style={textStyle}>Loading host settings…</Text>
@@ -179,6 +182,48 @@ export function InboxSidebarSettingsScreen({
   );
 }
 
+function TriageSettingsSection({
+  layoutSettings,
+}: {
+  readonly layoutSettings: ReadyLayoutSettings;
+}) {
+  const { triageShelves, stickyReview } = layoutSettings.values;
+
+  const saveLayoutPatch = useCallback(
+    (patch: Partial<Pick<ReadyLayoutSettings["values"], "triageShelves" | "stickyReview">>) => {
+      void layoutSettings.save(
+        {
+          ...layoutSettings.values,
+          ...patch,
+        },
+        layoutSettings.revision,
+      );
+    },
+    [layoutSettings],
+  );
+
+  return (
+    <SettingsSection title="Shelves & triage">
+      <SettingsCard>
+        <SettingsSwitch
+          label="Action, Review, and Running shelves"
+          hint="Split Active into Action (explicitly flagged), Review (finished, woken, input, failed, and untriaged), and Running (working/waiting). Action items are protected from inactivity auto-settle."
+          value={triageShelves}
+          disabled={layoutSettings.saving}
+          onValueChange={(next) => saveLayoutPatch({ triageShelves: next })}
+        />
+        <SettingsSwitch
+          label="Keep Done & Woke until replied or triaged"
+          hint="Prevent clicking into a workspace from clearing its Done status, dimming the row, or dismissing its Woke reason until you reply or move it."
+          value={stickyReview}
+          disabled={layoutSettings.saving}
+          onValueChange={(next) => saveLayoutPatch({ stickyReview: next })}
+        />
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
 function CardDisplaySettingsSection({
   layoutSettings,
   theme,
@@ -187,6 +232,7 @@ function CardDisplaySettingsSection({
   readonly theme: PluginSurfaceProps["theme"];
 }) {
   const card = layoutSettings.values.cardDisplay;
+  const stickyReview = layoutSettings.values.stickyReview;
 
   const saveCardPatch = useCallback(
     (patch: Partial<CardDisplaySettings>) => {
@@ -206,7 +252,7 @@ function CardDisplaySettingsSection({
 
   return (
     <SettingsSection title="Card display">
-      <CardDisplayPreview cardDisplay={card} theme={theme} />
+      <CardDisplayPreview cardDisplay={card} stickyReview={stickyReview} theme={theme} />
       <SettingsCard>
         <SettingsSwitch
           label="Project icon"
@@ -350,7 +396,10 @@ function ReadySettingsForm({
     <View style={{ gap: 16 }}>
       {sidebarView ? <SidebarViewActivationSection sidebarView={sidebarView} /> : null}
       {layoutSettings ? (
-        <CardDisplaySettingsSection layoutSettings={layoutSettings} theme={theme} />
+        <>
+          <TriageSettingsSection layoutSettings={layoutSettings} />
+          <CardDisplaySettingsSection layoutSettings={layoutSettings} theme={theme} />
+        </>
       ) : null}
 
       <SettingsSection title="GitHub connection">

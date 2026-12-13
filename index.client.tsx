@@ -12,6 +12,8 @@ import {
 import { InboxSidebarView } from "./client/sidebar-view";
 import {
   hideWorkspace,
+  moveToActionWorkspace,
+  moveToReviewWorkspace,
   requestRegenerateTitle,
   settleWorkspace,
   snoozeWorkspaceGitHub,
@@ -102,6 +104,21 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeToggleActionCmd = client.addCommandCenterItem({
+    id: "toggle-action",
+    title: "Move workspace to Action / Review",
+    icon: "Flag",
+    context: "workspace",
+    async onSelect({ paseo, workspace }) {
+      const state = readSidebarState(workspace.metadata);
+      if (state.action) {
+        await moveToReviewWorkspace(paseo, workspace.ref, state);
+      } else {
+        await moveToActionWorkspace(paseo, workspace.ref, workspace.pinnedAt !== null, state);
+      }
+    },
+  });
+
   const removeToggleSettleCmd = client.addCommandCenterItem({
     id: "toggle-settle",
     title: "Settle / Un-settle workspace",
@@ -159,6 +176,7 @@ export default function contribute(client: PluginClientContext) {
     removeToggleHideCmd();
     removeTogglePinCmd();
     removeToggleSettleCmd();
+    removeToggleActionCmd();
     removeWakeCmd();
     removeSnoozeGitHubCmd();
     removeToggleSidebarCmd?.();

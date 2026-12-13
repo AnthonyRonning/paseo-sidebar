@@ -32,6 +32,7 @@ export function WorkspaceMenuModal({
   branch,
   directory,
   section,
+  triageShelves = false,
   isPinned,
   canMoveUp,
   canMoveDown,
@@ -41,6 +42,8 @@ export function WorkspaceMenuModal({
   detectedTarget,
   theme,
   onTogglePin,
+  onMoveToAction,
+  onMoveToReview,
   onMoveUp,
   onMoveDown,
   onSnoozeGitHubQuick,
@@ -69,6 +72,7 @@ export function WorkspaceMenuModal({
   readonly branch: string | null;
   readonly directory: string;
   readonly section: SidebarSection;
+  readonly triageShelves?: boolean;
   readonly isPinned: boolean;
   readonly canMoveUp: boolean;
   readonly canMoveDown: boolean;
@@ -78,6 +82,8 @@ export function WorkspaceMenuModal({
   readonly detectedTarget: GitHubTarget | null;
   readonly theme: PluginTheme;
   readonly onTogglePin: () => void;
+  readonly onMoveToAction: () => void;
+  readonly onMoveToReview: () => void;
   readonly onMoveUp: () => void;
   readonly onMoveDown: () => void;
   readonly onSnoozeGitHubQuick: () => void;
@@ -202,6 +208,26 @@ export function WorkspaceMenuModal({
 
   const menuItems = (
     <View style={{ gap: 1 }}>
+      {triageShelves ? (
+        section === "action" ? (
+          <MenuItem
+            icon="Inbox"
+            label="Move to Review"
+            theme={theme}
+            onHoverIn={closeSubmenu}
+            onPress={runAndClose(onMoveToReview)}
+          />
+        ) : (
+          <MenuItem
+            icon="Flag"
+            label="Move to Action"
+            theme={theme}
+            onHoverIn={closeSubmenu}
+            onPress={runAndClose(onMoveToAction)}
+          />
+        )
+      ) : null}
+
       {section === "settled" ? (
         <MenuItem
           icon="RotateCcw"
