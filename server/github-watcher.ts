@@ -327,19 +327,27 @@ export function evaluateTargetStateTransition(input: {
   readonly settings: Pick<SidebarHostValues, "settleOnPrMerged" | "settleOnPrClosed">;
   readonly nowIso: string;
   readonly isMultiTarget?: boolean;
+  readonly allowAutoSettle?: boolean;
 }): GitHubActivityOutcome | null {
-  const { github, state, currentState, updatedAt, settings, nowIso, isMultiTarget } = input;
+  const {
+    github,
+    state,
+    currentState,
+    updatedAt,
+    settings,
+    nowIso,
+    isMultiTarget,
+    allowAutoSettle,
+  } = input;
   const baseline = github.baseline;
   if (!baseline || baseline.prState !== "OPEN") return null;
 
+  const canAutoSettle = allowAutoSettle ?? !isMultiTarget;
   const target: GitHubTarget = github.target;
   if (target.kind === "pr" && currentState !== "OPEN") {
     if (currentState === "MERGED") {
-      if (!isMultiTarget && settings.settleOnPrMerged && !state.autoSettleDisabled) {
+      if (canAutoSettle && settings.settleOnPrMerged && !state.autoSettleDisabled) {
         return { kind: "auto_settle", reason: "pr_merged" };
-      }
-      if (isMultiTarget && !github.triggers.prState) {
-        return null;
       }
       return {
         kind: "wake",
@@ -353,11 +361,8 @@ export function evaluateTargetStateTransition(input: {
       };
     }
     if (currentState === "CLOSED") {
-      if (!isMultiTarget && settings.settleOnPrClosed && !state.autoSettleDisabled) {
+      if (canAutoSettle && settings.settleOnPrClosed && !state.autoSettleDisabled) {
         return { kind: "auto_settle", reason: "pr_closed" };
-      }
-      if (isMultiTarget && !github.triggers.prState) {
-        return null;
       }
       return {
         kind: "wake",
@@ -373,9 +378,6 @@ export function evaluateTargetStateTransition(input: {
   }
 
   if (target.kind === "issue" && currentState === "CLOSED") {
-    if (isMultiTarget && !github.triggers.prState) {
-      return null;
-    }
     return {
       kind: "wake",
       woke: {
@@ -406,9 +408,20 @@ export function evaluateGitHubActivity(input: {
   readonly settings: SidebarHostValues;
   readonly nowIso: string;
   readonly isMultiTarget?: boolean;
+  readonly allowAutoSettle?: boolean;
 }): GitHubActivityOutcome {
-  const { snooze, github, state, detail, selfLogin, selfEmails, settings, nowIso, isMultiTarget } =
-    input;
+  const {
+    snooze,
+    github,
+    state,
+    detail,
+    selfLogin,
+    selfEmails,
+    settings,
+    nowIso,
+    isMultiTarget,
+    allowAutoSettle,
+  } = input;
   const baseline = github.baseline;
   if (!baseline) return { kind: "noop" };
 
@@ -425,6 +438,7 @@ export function evaluateGitHubActivity(input: {
     settings,
     nowIso,
     isMultiTarget,
+    allowAutoSettle,
   });
   if (stateTransition) return stateTransition;
 

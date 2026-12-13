@@ -4690,8 +4690,8 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
       github,
     };
 
-    // Merging PR #102 does not auto-settle a multi-PR snooze when prState trigger is off
-    const mergedOutcome = evaluateGitHubActivity({
+    // Merging PR #102 while another PR is still open wakes (instead of auto-settling or ignoring)
+    const mergedWhileOtherOpen = evaluateGitHubActivity({
       snooze,
       github,
       state: DEFAULT_SIDEBAR_STATE,
@@ -4711,8 +4711,64 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
       settings: { ...DEFAULT_HOST_SETTINGS, settleOnPrMerged: true },
       nowIso: "2026-12-10T10:16:00.000Z",
       isMultiTarget: true,
+      allowAutoSettle: false,
     });
-    expect(mergedOutcome.kind).toBe("noop");
+    expect(mergedWhileOtherOpen.kind).toBe("wake");
+    if (mergedWhileOtherOpen.kind === "wake") {
+      expect(mergedWhileOtherOpen.woke.summary).toBe("PR #102 merged");
+    }
+
+    // Merging the final open PR in a multi-PR snooze honors settleOnPrMerged (auto-settle when on, wake when off)
+    const mergedFinalAutoSettle = evaluateGitHubActivity({
+      snooze,
+      github,
+      state: DEFAULT_SIDEBAR_STATE,
+      detail: {
+        target: pr2,
+        state: "MERGED",
+        isDraft: false,
+        updatedAt: "2026-12-10T10:15:00.000Z",
+        headSha: "aaa111",
+        checksState: "passed",
+        reviewDecision: "approved",
+        comments: [],
+        reviews: [],
+        commits: [],
+      },
+      selfLogin: "alice",
+      settings: { ...DEFAULT_HOST_SETTINGS, settleOnPrMerged: true },
+      nowIso: "2026-12-10T10:16:00.000Z",
+      isMultiTarget: true,
+      allowAutoSettle: true,
+    });
+    expect(mergedFinalAutoSettle).toEqual({ kind: "auto_settle", reason: "pr_merged" });
+
+    const mergedFinalWake = evaluateGitHubActivity({
+      snooze,
+      github,
+      state: DEFAULT_SIDEBAR_STATE,
+      detail: {
+        target: pr2,
+        state: "MERGED",
+        isDraft: false,
+        updatedAt: "2026-12-10T10:15:00.000Z",
+        headSha: "aaa111",
+        checksState: "passed",
+        reviewDecision: "approved",
+        comments: [],
+        reviews: [],
+        commits: [],
+      },
+      selfLogin: "alice",
+      settings: { ...DEFAULT_HOST_SETTINGS, settleOnPrMerged: false },
+      nowIso: "2026-12-10T10:16:00.000Z",
+      isMultiTarget: true,
+      allowAutoSettle: true,
+    });
+    expect(mergedFinalWake.kind).toBe("wake");
+    if (mergedFinalWake.kind === "wake") {
+      expect(mergedFinalWake.woke.summary).toBe("PR #102 merged");
+    }
 
     // Comment on PR #102 wakes with `#102:` prefix and links directly to PR #102
     const commentOutcome = evaluateGitHubActivity({
@@ -4927,6 +4983,205 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
       const woke = readSidebarState(ws.metadata).woke;
       expect(woke?.summary).toBe("#202: Comment from @carol");
       expect(woke?.url).toBe("https://github.com/org/repo/pull/202#issuecomment-5");
+
+      await monitor.stop();
+    } finally {
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("wakes on partial multi-PR merge and honors settleOnPrMerged once all watched PRs are merged", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+      const pr1 = parseGitHubUrl("https://github.com/org/repo/pull/301")!;
+      const pr2 = parseGitHubUrl("https://github.com/org/repo/pull/302")!;
+      const openBaseline = {
+        capturedAt: "2026-12-10T11:55:00.000Z",
+        prState: "OPEN",
+        updatedAt: "2026-12-10T11:50:00.000Z",
+        headSha: "sha-open",
+        lastCommentAt: "2026-12-10T11:50:00.000Z",
+        lastReviewAt: "2026-12-10T11:50:00.000Z",
+        checksState: null,
+      };
+      const mergedBaseline = { ...openBaseline, prState: "MERGED" };
+
+      const wsPartial = {
+        id: "ws-partial",
+        name: "partial",
+        title: "Two open PRs",
+        projectId: "proj-1",
+        projectKind: "git" as const,
+        projectRootPath: "/tmp/repo",
+        workspaceDirectory: "/tmp/repo",
+        background: false,
+        archivingAt: null,
+        pinnedAt: null,
+        createdAt: "2026-12-10T10:00:00.000Z",
+        status: "done" as const,
+        statusEnteredAt: "2026-12-10T11:00:00.000Z",
+        lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+        activityAt: "2026-12-10T11:00:00.000Z",
+        metadata: {
+          [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE },
+          [SNOOZE_META_KEY]: {
+            mode: "github",
+            snoozedAt: "2026-12-10T11:55:00.000Z",
+            snoozedUntil: null,
+            github: {
+              target: pr1,
+              targets: [
+                { target: pr1, baseline: openBaseline },
+                { target: pr2, baseline: openBaseline },
+              ],
+              triggers: DEFAULT_GITHUB_TRIGGERS,
+              baseline: openBaseline,
+              status: "watching",
+              checkRequestedAt: null,
+              lastError: null,
+            },
+          } satisfies WorkspaceSnooze,
+        } as Record<string, unknown>,
+      };
+
+      const wsAllMerged = {
+        ...wsPartial,
+        id: "ws-all-merged",
+        name: "all-merged",
+        title: "Last open PR merges",
+        metadata: {
+          [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE },
+          [SNOOZE_META_KEY]: {
+            mode: "github",
+            snoozedAt: "2026-12-10T11:55:00.000Z",
+            snoozedUntil: null,
+            github: {
+              target: pr1,
+              targets: [
+                { target: pr1, baseline: mergedBaseline },
+                { target: pr2, baseline: openBaseline },
+              ],
+              triggers: DEFAULT_GITHUB_TRIGGERS,
+              baseline: mergedBaseline,
+              status: "watching",
+              checkRequestedAt: null,
+              lastError: null,
+            },
+          } satisfies WorkspaceSnooze,
+        } as Record<string, unknown>,
+      };
+
+      const wsById = new Map([
+        [wsPartial.id, wsPartial],
+        [wsAllMerged.id, wsAllMerged],
+      ]);
+
+      // Probe #1: PR #301 merges while PR #302 stays OPEN -> wsPartial wakes with "PR #301 merged"
+      // Probe #2 (not needed for wsPartial): wait — both wsPartial and wsAllMerged watch #301 and #302!
+      // Use a distinct PR #303 for wsAllMerged so one single probe tests both cleanly.
+      const pr3 = parseGitHubUrl("https://github.com/org/repo/pull/303")!;
+      (wsAllMerged.metadata[SNOOZE_META_KEY] as WorkspaceSnooze).github!.targets = [
+        { target: pr1, baseline: mergedBaseline },
+        { target: pr3, baseline: openBaseline },
+      ];
+
+      globalThis.fetch = vi.fn(async () => {
+        return new Response(
+          JSON.stringify({
+            data: {
+              r0: {
+                t0: {
+                  state: "MERGED",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T12:01:00.000Z",
+                  headRefOid: "sha-open",
+                  comments: { totalCount: 0 },
+                  reviews: { totalCount: 0 },
+                  reviewThreads: { totalCount: 0 },
+                },
+                t1: {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T11:50:00.000Z",
+                  headRefOid: "sha-open",
+                  comments: { totalCount: 0 },
+                  reviews: { totalCount: 0 },
+                  reviewThreads: { totalCount: 0 },
+                },
+                t2: {
+                  state: "MERGED",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T12:01:00.000Z",
+                  headRefOid: "sha-open",
+                  comments: { totalCount: 0 },
+                  reviews: { totalCount: 0 },
+                  reviewThreads: { totalCount: 0 },
+                },
+              },
+              rateLimit: { remaining: 4900, resetAt: "2026-12-10T13:00:00.000Z" },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const fakePaseo = {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [wsPartial, wsAllMerged],
+            subscription: { release: async () => {} },
+          })),
+          subscribe: vi.fn(() => () => {}),
+          ref: vi.fn((id: string) => ({
+            setMetadata: vi.fn(async (patch: Record<string, unknown>) => {
+              const target = wsById.get(id)!;
+              target.metadata = { ...target.metadata, ...patch };
+            }),
+            setPinned: vi.fn(async () => {}),
+          })),
+        },
+        projects: {
+          list: vi.fn(async () => ({ projects: [] })),
+          subscribe: vi.fn(() => () => {}),
+        },
+        agents: {
+          list: vi.fn(async () => ({ entries: [] })),
+        },
+      };
+
+      const authStore = new GitHubAuthStore();
+      vi.spyOn(authStore, "resolveAuthDetailed").mockImplementation(async (host) => ({
+        auth: { host: host.toLowerCase(), token: "ghp_test", source: "pat" },
+        error: null,
+      }));
+
+      const monitor = new WorkspaceMonitor(
+        fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+        authStore,
+      );
+      monitor.updateSettings({
+        ...DEFAULT_HOST_SETTINGS,
+        githubToken: "ghp_test",
+        githubHost: "github.com",
+        pollIntervalSeconds: 60,
+        settleOnPrMerged: true,
+      });
+
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(60_500);
+
+      // wsPartial: #301 merged while #302 is still OPEN -> woke (not settled!)
+      expect(readWorkspaceSnooze(wsPartial.metadata)).toBeNull();
+      expect(readSidebarState(wsPartial.metadata).settled).toBe(false);
+      expect(readSidebarState(wsPartial.metadata).woke?.summary).toBe("PR #301 merged");
+
+      // wsAllMerged: #301 was already MERGED and #303 just merged -> all watched PRs merged -> auto-settled!
+      expect(readWorkspaceSnooze(wsAllMerged.metadata)).toBeNull();
+      expect(readSidebarState(wsAllMerged.metadata).settled).toBe(true);
+      expect(readSidebarState(wsAllMerged.metadata).settledReason).toBe("pr_merged");
 
       await monitor.stop();
     } finally {

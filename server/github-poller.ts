@@ -92,6 +92,33 @@ function probeMemoryKey(workspaceId: string, target: GitHubTarget): string {
   return `${workspaceId}:${gitHubTargetIdentity(target)}`;
 }
 
+/**
+ * Returns true when auto-settling on a merged/closed PR is allowed:
+ * - Always true for single-target snoozes.
+ * - For multi-target snoozes, only true when every other watched PR/issue is already
+ *   merged or closed (so merging 1 of N open PRs wakes instead of settling the workspace).
+ */
+function canAutoSettleOnTargetClose(
+  github: GitHubSnooze,
+  closingTarget: GitHubTarget,
+  probeSnapshots?: ReadonlyMap<string, TargetProbeSnapshot>,
+): boolean {
+  const watches = getGitHubSnoozeWatches(github);
+  if (watches.length <= 1) return true;
+  const closingId = gitHubTargetIdentity(closingTarget);
+  for (const watch of watches) {
+    if (gitHubTargetIdentity(watch.target) === closingId) continue;
+    const latestState =
+      probeSnapshots?.get(gitHubTargetKey(watch.target))?.state ??
+      watch.baseline?.prState ??
+      "OPEN";
+    if (latestState === "OPEN") {
+      return false;
+    }
+  }
+  return true;
+}
+
 function upsertProbeItem(
   map: Map<string, MutableProbeItem>,
   item: MutableProbeItem,
@@ -303,6 +330,7 @@ export class GitHubPoller {
         settings: this.ctx.getSettings(),
         nowIso,
         isMultiTarget,
+        allowAutoSettle: canAutoSettleOnTargetClose(github, matchingWatch.target),
       });
       if (transition?.kind === "auto_settle") {
         void this.ctx.settleWorkspace(
@@ -1243,6 +1271,11 @@ export class GitHubPoller {
               settings: this.ctx.getSettings(),
               nowIso,
               isMultiTarget: entry.isMultiTarget,
+              allowAutoSettle: canAutoSettleOnTargetClose(
+                entry.github,
+                target,
+                probeResult.snapshots,
+              ),
             });
             if (stateTransition) {
               if (matchesManualPr) snoozeHandledManualPrIds.add(workspaceId);
@@ -1528,6 +1561,7 @@ export class GitHubPoller {
       settings: this.ctx.getSettings(),
       nowIso,
       isMultiTarget,
+      allowAutoSettle: canAutoSettleOnTargetClose(snooze.github, target),
     });
 
     if (outcome.kind === "wake") {
