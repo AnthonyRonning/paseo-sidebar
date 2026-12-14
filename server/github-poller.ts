@@ -19,6 +19,7 @@ import {
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
 } from "../shared/metadata";
+import type { SidebarHostValues } from "../shared/settings";
 import { gitHubTargetKey, runBounded } from "./async-utils";
 import {
   fetchTargetDetail,
@@ -90,6 +91,55 @@ interface ActiveGitHubSnoozeEntry {
 
 function probeMemoryKey(workspaceId: string, target: GitHubTarget): string {
   return `${workspaceId}:${gitHubTargetIdentity(target)}`;
+}
+
+interface TargetCloseContext {
+  readonly sameHostProbeSnapshots?: ReadonlyMap<string, TargetProbeSnapshot>;
+  readonly statesByIdentity?: ReadonlyMap<string, string>;
+}
+
+/**
+ * Returns true when auto-settling on a merged/closed PR is allowed:
+ * - Always true for single-target snoozes.
+ * - For multi-target snoozes, only true when every other watched PR/issue is already
+ *   merged or closed, and no sibling PR transitioned from OPEN into a state whose
+ *   auto-settle setting is disabled (preventing target-order-dependent settles).
+ */
+function canAutoSettleOnTargetClose(
+  github: GitHubSnooze,
+  closingTarget: GitHubTarget,
+  settings: Pick<SidebarHostValues, "settleOnPrMerged" | "settleOnPrClosed">,
+  context?: TargetCloseContext,
+): boolean {
+  const watches = getGitHubSnoozeWatches(github);
+  if (watches.length <= 1) return true;
+  const closingId = gitHubTargetIdentity(closingTarget);
+  const closingHost = closingTarget.host.toLowerCase();
+  for (const watch of watches) {
+    const watchId = gitHubTargetIdentity(watch.target);
+    if (watchId === closingId) continue;
+    const sameHostState =
+      watch.target.host.toLowerCase() === closingHost
+        ? context?.sameHostProbeSnapshots?.get(gitHubTargetKey(watch.target))?.state
+        : undefined;
+    const latestState =
+      context?.statesByIdentity?.get(watchId) ??
+      sameHostState ??
+      watch.baseline?.prState ??
+      "OPEN";
+    if (latestState === "OPEN") {
+      return false;
+    }
+    if (watch.target.kind === "pr" && watch.baseline?.prState === "OPEN") {
+      if (latestState === "CLOSED" && !settings.settleOnPrClosed) {
+        return false;
+      }
+      if (latestState === "MERGED" && !settings.settleOnPrMerged) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function upsertProbeItem(
@@ -295,14 +345,16 @@ export class GitHubPoller {
       : undefined;
 
     if (runtimeState === "MERGED" || runtimeState === "CLOSED") {
+      const settings = this.ctx.getSettings();
       const transition = evaluateTargetStateTransition({
         github: singleGithub,
         state,
         currentState: runtimeState,
         updatedAt: refreshedAt ?? nowIso,
-        settings: this.ctx.getSettings(),
+        settings,
         nowIso,
         isMultiTarget,
+        allowAutoSettle: canAutoSettleOnTargetClose(github, matchingWatch.target, settings),
       });
       if (transition?.kind === "auto_settle") {
         void this.ctx.settleWorkspace(
@@ -628,72 +680,87 @@ export class GitHubPoller {
     const watches = getGitHubSnoozeWatches(snooze.github);
     const isMultiTarget = watches.length > 1;
     const settings = this.ctx.getSettings();
+    const readyWatches = watches.filter((watch) => watch.baseline !== null);
+    if (readyWatches.length === 0) return;
 
-    for (let idx = 0; idx < watches.length; idx += 1) {
-      const watch = watches[idx]!;
-      if (!watch.baseline || this.ctx.isDisposed()) continue;
-      const target: GitHubTarget = watch.target;
-      const matchesManualPr = snoozeMatchesManualPr(state, target);
-      const effectiveOptions: TargetDetailFetchOptions = detailOptions ?? {
-        includeChecks: snooze.github.triggers.checks || matchesManualPr,
-        includeComments: snooze.github.triggers.comments,
-        includeReviews: target.kind === "pr" && snooze.github.triggers.reviews,
-        includeReviewThreads: target.kind === "pr" && snooze.github.triggers.comments,
-        includeCommits: target.kind === "pr" && snooze.github.triggers.commits,
-      };
-      const needActorCheck =
-        effectiveOptions.includeComments !== false ||
-        effectiveOptions.includeReviews !== false ||
-        effectiveOptions.includeReviewThreads !== false ||
-        effectiveOptions.includeCommits !== false;
-      const needGitEmail =
-        target.kind === "pr" &&
-        snooze.github.triggers.commits &&
-        effectiveOptions.includeCommits !== false;
-      const emailCwd = needGitEmail
-        ? (workspace.projectRootPath || workspace.workspaceDirectory)
-        : null;
+    const fetched = await Promise.all(
+      readyWatches.map(async (watch) => {
+        const target: GitHubTarget = watch.target;
+        const matchesManualPr = snoozeMatchesManualPr(state, target);
+        const effectiveOptions: TargetDetailFetchOptions = detailOptions ?? {
+          includeChecks: snooze.github!.triggers.checks || matchesManualPr,
+          includeComments: snooze.github!.triggers.comments,
+          includeReviews: target.kind === "pr" && snooze.github!.triggers.reviews,
+          includeReviewThreads: target.kind === "pr" && snooze.github!.triggers.comments,
+          includeCommits: target.kind === "pr" && snooze.github!.triggers.commits,
+        };
+        const needActorCheck =
+          effectiveOptions.includeComments !== false ||
+          effectiveOptions.includeReviews !== false ||
+          effectiveOptions.includeReviewThreads !== false ||
+          effectiveOptions.includeCommits !== false;
+        const needGitEmail =
+          target.kind === "pr" &&
+          snooze.github!.triggers.commits &&
+          effectiveOptions.includeCommits !== false;
+        const emailCwd = needGitEmail
+          ? (workspace.projectRootPath || workspace.workspaceDirectory)
+          : null;
 
-      const fetchDetail = () => {
-        if (!detailCache) {
-          return fetchTargetDetail(target, effectiveOptions, this.ctx.authStore, settings);
-        }
-        const mask = [
-          effectiveOptions.includeChecks ? "1" : "0",
-          effectiveOptions.includeComments !== false ? "1" : "0",
-          effectiveOptions.includeReviews !== false ? "1" : "0",
-          effectiveOptions.includeReviewThreads !== false ? "1" : "0",
-          effectiveOptions.includeCommits !== false ? "1" : "0",
-        ].join("");
-        const cacheKey = `${target.host.toLowerCase()}:${gitHubTargetKey(target)}:${mask}`;
-        let promise = detailCache.get(cacheKey);
-        if (!promise) {
-          promise = fetchTargetDetail(target, effectiveOptions, this.ctx.authStore, settings);
-          detailCache.set(cacheKey, promise);
-        }
-        return promise;
-      };
+        const fetchDetail = () => {
+          if (!detailCache) {
+            return fetchTargetDetail(target, effectiveOptions, this.ctx.authStore, settings);
+          }
+          const mask = [
+            effectiveOptions.includeChecks ? "1" : "0",
+            effectiveOptions.includeComments !== false ? "1" : "0",
+            effectiveOptions.includeReviews !== false ? "1" : "0",
+            effectiveOptions.includeReviewThreads !== false ? "1" : "0",
+            effectiveOptions.includeCommits !== false ? "1" : "0",
+          ].join("");
+          const cacheKey = `${target.host.toLowerCase()}:${gitHubTargetKey(target)}:${mask}`;
+          let promise = detailCache.get(cacheKey);
+          if (!promise) {
+            promise = fetchTargetDetail(target, effectiveOptions, this.ctx.authStore, settings);
+            detailCache.set(cacheKey, promise);
+          }
+          return promise;
+        };
 
-      const [detailResult, selfLogin, selfEmail] = await Promise.all([
-        fetchDetail(),
-        needActorCheck
-          ? this.ctx.authStore.resolveSelfLogin(target.host, settings)
-          : Promise.resolve(null),
-        emailCwd ? this.ctx.authStore.resolveGitEmail(emailCwd) : Promise.resolve(null),
-      ]);
+        const [detailResult, selfLogin, selfEmail] = await Promise.all([
+          fetchDetail(),
+          needActorCheck
+            ? this.ctx.authStore.resolveSelfLogin(target.host, settings)
+            : Promise.resolve(null),
+          emailCwd ? this.ctx.authStore.resolveGitEmail(emailCwd) : Promise.resolve(null),
+        ]);
 
-      this.applyRateLimit(target.host, detailResult);
+        this.applyRateLimit(target.host, detailResult);
+        return { target, detailResult, selfLogin, selfEmail };
+      }),
+    );
+
+    if (this.ctx.isDisposed()) return;
+    const statesByIdentity = new Map<string, string>();
+    for (const item of fetched) {
+      if (item.detailResult.data) {
+        statesByIdentity.set(gitHubTargetIdentity(item.target), item.detailResult.data.state);
+      }
+    }
+
+    for (let idx = 0; idx < fetched.length; idx += 1) {
       if (this.ctx.isDisposed()) return;
-
+      const item = fetched[idx]!;
       const settledOrWoke = await this.applyStage2SnoozeOutcome(
         workspaceId,
-        clearRequest && idx === watches.length - 1,
-        target,
+        clearRequest && idx === fetched.length - 1,
+        item.target,
         isMultiTarget,
-        detailResult.data,
-        detailResult.error,
-        selfLogin,
-        selfEmail,
+        item.detailResult.data,
+        item.detailResult.error,
+        item.selfLogin,
+        item.selfEmail,
+        { statesByIdentity },
       );
       if (settledOrWoke) return;
     }
@@ -1235,14 +1302,18 @@ export class GitHubPoller {
             };
 
             const nowIso = new Date().toISOString();
+            const settings = this.ctx.getSettings();
             const stateTransition = evaluateTargetStateTransition({
               github: singleGithub,
               state: latestState,
               currentState: probe.state,
               updatedAt: probe.updatedAt,
-              settings: this.ctx.getSettings(),
+              settings,
               nowIso,
               isMultiTarget: entry.isMultiTarget,
+              allowAutoSettle: canAutoSettleOnTargetClose(entry.github, target, settings, {
+                sameHostProbeSnapshots: probeResult.snapshots,
+              }),
             });
             if (stateTransition) {
               if (matchesManualPr) snoozeHandledManualPrIds.add(workspaceId);
@@ -1459,6 +1530,7 @@ export class GitHubPoller {
         errorMessage,
         effectiveSelfLogin,
         selfEmail,
+        { sameHostProbeSnapshots: probeResult.snapshots },
       );
       if (resolved) {
         resolvedWorkspaceIds.add(task.workspaceId);
@@ -1475,6 +1547,7 @@ export class GitHubPoller {
     error: string | null,
     selfLogin: string | null,
     selfEmail: string | null,
+    closeContext?: TargetCloseContext,
   ): Promise<boolean> {
     if (this.ctx.isDisposed()) return false;
     const workspace = this.ctx.workspaces.get(workspaceId);
@@ -1518,6 +1591,7 @@ export class GitHubPoller {
     }
 
     const singleGithub = createSingleTargetSnoozeView(snooze.github, watch);
+    const settings = this.ctx.getSettings();
     const outcome = evaluateGitHubActivity({
       snooze,
       github: singleGithub,
@@ -1525,9 +1599,10 @@ export class GitHubPoller {
       detail,
       selfLogin,
       selfEmails,
-      settings: this.ctx.getSettings(),
+      settings,
       nowIso,
       isMultiTarget,
+      allowAutoSettle: canAutoSettleOnTargetClose(snooze.github, target, settings, closeContext),
     });
 
     if (outcome.kind === "wake") {

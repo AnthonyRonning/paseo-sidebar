@@ -353,6 +353,7 @@ export class WorkspaceMonitor {
       nextPromptMs > 0 &&
       nextPromptMs > (Number.isFinite(prevPromptMs) ? prevPromptMs : 0);
 
+    let snoozeHandledPrFastPath = false;
     if (
       snooze &&
       (isSnoozedWorkspaceResumed(snooze, workspace.lastUserMessageAt) || promptAdvancedWhileSnoozed)
@@ -365,11 +366,13 @@ export class WorkspaceMonitor {
       hasPendingGitHubBaselines(snooze.github)
     ) {
       void this.githubPoller.captureBaselineForWorkspace(workspace.id);
-    } else if (!this.githubPoller.handleRuntimePrFastPath(workspace, state, snooze)) {
+    } else if (this.githubPoller.handleRuntimePrFastPath(workspace, state, snooze)) {
+      snoozeHandledPrFastPath = true;
+    } else {
       this.githubPoller.handleCheckRequestIfNew(workspace.id, snooze.github.checkRequestedAt);
     }
 
-    if (!state.settled && !state.hidden && !state.autoSettleDisabled) {
+    if (!snoozeHandledPrFastPath && !state.settled && !state.hidden && !state.autoSettleDisabled) {
       void this.autoSettleRunner.evaluateForWorkspace(workspace);
     } else if (
       state.settled &&
@@ -646,6 +649,7 @@ export class WorkspaceMonitor {
       settled: false,
       settledAt: null,
       settledReason: null,
+      ...(woke.reason === "github_pr_state" ? { unsettledAt: new Date().toISOString() } : {}),
       action: false,
       actionAt: null,
       actionOrderKey: null,

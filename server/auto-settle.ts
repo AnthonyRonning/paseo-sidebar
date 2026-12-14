@@ -1,9 +1,10 @@
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
-import type {
-  SettledReason,
-  WorkspacePrSummary,
-  WorkspaceSidebarState,
-  WorkspaceSnooze,
+import {
+  getGitHubSnoozeWatches,
+  type SettledReason,
+  type WorkspacePrSummary,
+  type WorkspaceSidebarState,
+  type WorkspaceSnooze,
 } from "../shared/metadata";
 import type { SidebarHostValues } from "../shared/settings";
 
@@ -78,8 +79,13 @@ export function evaluateAutoSettleCandidate(input: {
       ? prStateChangedAtMs
       : Math.max(prStateChangedAtMs, parseMs(workspace.prRefreshedAt), parseMs(workspace.activityAt));
 
+  const isMultiTargetSnoozed = Boolean(
+    snooze?.github && getGitHubSnoozeWatches(snooze.github).length > 1,
+  );
+  const suppressPrAutoSettle = isMultiTargetSnoozed || state.woke?.reason === "github_pr_state";
+
   // 1. PR merged
-  if (settings.settleOnPrMerged && pr?.isMerged) {
+  if (!suppressPrAutoSettle && settings.settleOnPrMerged && pr?.isMerged) {
     // Only skip if user explicitly unsettled or sent a prompt AFTER this merged state was known.
     if (resumedAtMs === 0 || prEventMs > resumedAtMs) {
       return { shouldSettle: true, reason: "pr_merged", verifyClosedPrNotMasked: false };
@@ -87,7 +93,13 @@ export function evaluateAutoSettleCandidate(input: {
   }
 
   // 2. PR closed (unmerged) — always verify against #11644 (open PR from another checkout head owner)
-  if (settings.settleOnPrClosed && pr && !pr.isMerged && pr.state === "CLOSED") {
+  if (
+    !suppressPrAutoSettle &&
+    settings.settleOnPrClosed &&
+    pr &&
+    !pr.isMerged &&
+    pr.state === "CLOSED"
+  ) {
     if (resumedAtMs === 0 || prEventMs > resumedAtMs) {
       return { shouldSettle: true, reason: "pr_closed", verifyClosedPrNotMasked: true };
     }
