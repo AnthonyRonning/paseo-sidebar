@@ -4998,6 +4998,8 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
       vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
       const pr1 = parseGitHubUrl("https://github.com/org/repo/pull/301")!;
       const pr2 = parseGitHubUrl("https://github.com/org/repo/pull/302")!;
+      const pr3 = parseGitHubUrl("https://github.com/org/repo/pull/303")!;
+      const pr4 = parseGitHubUrl("https://github.com/org/repo/pull/304")!;
       const openBaseline = {
         capturedAt: "2026-12-10T11:55:00.000Z",
         prState: "OPEN",
@@ -5062,7 +5064,7 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
               target: pr1,
               targets: [
                 { target: pr1, baseline: mergedBaseline },
-                { target: pr2, baseline: openBaseline },
+                { target: pr3, baseline: openBaseline },
               ],
               triggers: DEFAULT_GITHUB_TRIGGERS,
               baseline: mergedBaseline,
@@ -5074,19 +5076,38 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
         } as Record<string, unknown>,
       };
 
+      const wsBothMergeTogether = {
+        ...wsPartial,
+        id: "ws-both-merged",
+        name: "both-merged",
+        title: "Both open PRs merge in one poll",
+        metadata: {
+          [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE },
+          [SNOOZE_META_KEY]: {
+            mode: "github",
+            snoozedAt: "2026-12-10T11:55:00.000Z",
+            snoozedUntil: null,
+            github: {
+              target: pr3,
+              targets: [
+                { target: pr3, baseline: openBaseline },
+                { target: pr4, baseline: openBaseline },
+              ],
+              triggers: DEFAULT_GITHUB_TRIGGERS,
+              baseline: openBaseline,
+              status: "watching",
+              checkRequestedAt: null,
+              lastError: null,
+            },
+          } satisfies WorkspaceSnooze,
+        } as Record<string, unknown>,
+      };
+
       const wsById = new Map([
         [wsPartial.id, wsPartial],
         [wsAllMerged.id, wsAllMerged],
+        [wsBothMergeTogether.id, wsBothMergeTogether],
       ]);
-
-      // Probe #1: PR #301 merges while PR #302 stays OPEN -> wsPartial wakes with "PR #301 merged"
-      // Probe #2 (not needed for wsPartial): wait — both wsPartial and wsAllMerged watch #301 and #302!
-      // Use a distinct PR #303 for wsAllMerged so one single probe tests both cleanly.
-      const pr3 = parseGitHubUrl("https://github.com/org/repo/pull/303")!;
-      (wsAllMerged.metadata[SNOOZE_META_KEY] as WorkspaceSnooze).github!.targets = [
-        { target: pr1, baseline: mergedBaseline },
-        { target: pr3, baseline: openBaseline },
-      ];
 
       globalThis.fetch = vi.fn(async () => {
         return new Response(
@@ -5120,6 +5141,15 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
                   reviews: { totalCount: 0 },
                   reviewThreads: { totalCount: 0 },
                 },
+                t3: {
+                  state: "MERGED",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T12:01:00.000Z",
+                  headRefOid: "sha-open",
+                  comments: { totalCount: 0 },
+                  reviews: { totalCount: 0 },
+                  reviewThreads: { totalCount: 0 },
+                },
               },
               rateLimit: { remaining: 4900, resetAt: "2026-12-10T13:00:00.000Z" },
             },
@@ -5131,7 +5161,7 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
       const fakePaseo = {
         workspaces: {
           list: vi.fn(async () => ({
-            entries: [wsPartial, wsAllMerged],
+            entries: [wsPartial, wsAllMerged, wsBothMergeTogether],
             subscription: { release: async () => {} },
           })),
           subscribe: vi.fn(() => () => {}),
@@ -5182,6 +5212,420 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
       expect(readWorkspaceSnooze(wsAllMerged.metadata)).toBeNull();
       expect(readSidebarState(wsAllMerged.metadata).settled).toBe(true);
       expect(readSidebarState(wsAllMerged.metadata).settledReason).toBe("pr_merged");
+
+      // wsBothMergeTogether: #303 and #304 both started OPEN and merged in the same poll -> auto-settled!
+      expect(readWorkspaceSnooze(wsBothMergeTogether.metadata)).toBeNull();
+      expect(readSidebarState(wsBothMergeTogether.metadata).settled).toBe(true);
+      expect(readSidebarState(wsBothMergeTogether.metadata).settledReason).toBe("pr_merged");
+
+      await monitor.stop();
+    } finally {
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps partial multi-PR merge woken when the merged PR is the workspace's own runtime or linked PR", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+      const prRuntime = parseGitHubUrl("https://github.com/org/repo/pull/401")!;
+      const prOther1 = parseGitHubUrl("https://github.com/org/repo/pull/402")!;
+      const prManual = parseGitHubUrl("https://github.com/org/repo/pull/403")!;
+      const prOther2 = parseGitHubUrl("https://github.com/org/repo/pull/404")!;
+      const openBaseline = {
+        capturedAt: "2026-12-10T11:55:00.000Z",
+        prState: "OPEN",
+        updatedAt: "2026-12-10T11:50:00.000Z",
+        headSha: "sha-open",
+        lastCommentAt: "2026-12-10T11:50:00.000Z",
+        lastReviewAt: "2026-12-10T11:50:00.000Z",
+        checksState: null,
+      };
+
+      const wsRuntime: Record<string, unknown> = {
+        id: "ws-runtime-partial",
+        name: "runtime-partial",
+        title: "Runtime PR + sibling PR",
+        projectId: "proj-1",
+        projectKind: "git" as const,
+        projectRootPath: "/tmp/repo",
+        workspaceDirectory: "/tmp/repo",
+        background: false,
+        archivingAt: null,
+        pinnedAt: null,
+        createdAt: "2026-12-10T10:00:00.000Z",
+        status: "done" as const,
+        statusEnteredAt: "2026-12-10T11:00:00.000Z",
+        lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+        activityAt: "2026-12-10T11:00:00.000Z",
+        githubRuntime: {
+          refreshedAt: "2026-12-10T11:55:00.000Z",
+          pullRequest: {
+            number: 401,
+            url: prRuntime.url,
+            state: "open",
+            isDraft: false,
+            isMerged: false,
+            checks: [],
+            checksStatus: null,
+            reviewDecision: null,
+            repoOwner: "org",
+            repoName: "repo",
+          },
+        },
+        metadata: {
+          [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE },
+          [SNOOZE_META_KEY]: {
+            mode: "github",
+            snoozedAt: "2026-12-10T11:55:00.000Z",
+            snoozedUntil: null,
+            github: {
+              target: prRuntime,
+              targets: [
+                { target: prRuntime, baseline: openBaseline },
+                { target: prOther1, baseline: openBaseline },
+              ],
+              triggers: DEFAULT_GITHUB_TRIGGERS,
+              baseline: openBaseline,
+              status: "watching",
+              checkRequestedAt: null,
+              lastError: null,
+            },
+          } satisfies WorkspaceSnooze,
+        } as Record<string, unknown>,
+      };
+
+      const wsManual: Record<string, unknown> = {
+        id: "ws-manual-partial",
+        name: "manual-partial",
+        title: "Manual linked PR + sibling PR",
+        projectId: "proj-1",
+        projectKind: "git" as const,
+        projectRootPath: "/tmp/repo",
+        workspaceDirectory: "/tmp/repo",
+        background: false,
+        archivingAt: null,
+        pinnedAt: null,
+        createdAt: "2026-12-10T10:00:00.000Z",
+        status: "done" as const,
+        statusEnteredAt: "2026-12-10T11:00:00.000Z",
+        lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+        activityAt: "2026-12-10T11:00:00.000Z",
+        metadata: {
+          [STATE_META_KEY]: {
+            ...DEFAULT_SIDEBAR_STATE,
+            githubTarget: prManual,
+            githubTargets: [prManual, prOther2],
+          },
+          [SNOOZE_META_KEY]: {
+            mode: "github",
+            snoozedAt: "2026-12-10T11:55:00.000Z",
+            snoozedUntil: null,
+            github: {
+              target: prManual,
+              targets: [
+                { target: prManual, baseline: openBaseline },
+                { target: prOther2, baseline: openBaseline },
+              ],
+              triggers: DEFAULT_GITHUB_TRIGGERS,
+              baseline: openBaseline,
+              status: "watching",
+              checkRequestedAt: null,
+              lastError: null,
+            },
+          } satisfies WorkspaceSnooze,
+        } as Record<string, unknown>,
+      };
+
+      const wsById = new Map<string, Record<string, unknown>>([
+        [wsRuntime.id as string, wsRuntime],
+        [wsManual.id as string, wsManual],
+      ]);
+      let workspaceListener: ((update: unknown) => void) | null = null;
+
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        const query = body.query ?? "";
+        const aliasMap: Record<string, unknown> = {};
+        const aliasRegex = /(t\d+):\s*pullRequest\(number:\s*(\d+)\)/g;
+        for (const match of query.matchAll(aliasRegex)) {
+          const alias = match[1]!;
+          const num = Number(match[2]);
+          const merged = num === 401 || num === 403;
+          aliasMap[alias] = {
+            state: merged ? "MERGED" : "OPEN",
+            isDraft: false,
+            updatedAt: merged ? "2026-12-10T12:01:00.000Z" : "2026-12-10T11:50:00.000Z",
+            headRefOid: "sha-open",
+            comments: { totalCount: 0 },
+            reviews: { totalCount: 0 },
+            reviewThreads: { totalCount: 0 },
+          };
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              r0: aliasMap,
+              rateLimit: { remaining: 4900, resetAt: "2026-12-10T13:00:00.000Z" },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const fakePaseo = {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [
+              { ...wsRuntime, metadata: { ...(wsRuntime.metadata as Record<string, unknown>) } },
+              { ...wsManual, metadata: { ...(wsManual.metadata as Record<string, unknown>) } },
+            ],
+            subscription: { release: async () => {} },
+          })),
+          subscribe: vi.fn((cb: (update: unknown) => void) => {
+            workspaceListener = cb;
+            return () => {
+              workspaceListener = null;
+            };
+          }),
+          ref: vi.fn((id: string) => ({
+            setMetadata: vi.fn(async (patch: Record<string, unknown>) => {
+              const target = wsById.get(id)!;
+              target.metadata = { ...(target.metadata as Record<string, unknown>), ...patch };
+              workspaceListener?.({
+                kind: "upsert",
+                workspace: { ...target, metadata: { ...(target.metadata as Record<string, unknown>) } },
+              });
+            }),
+            setPinned: vi.fn(async () => {}),
+          })),
+        },
+        projects: {
+          list: vi.fn(async () => ({ projects: [] })),
+          subscribe: vi.fn(() => () => {}),
+        },
+        agents: {
+          list: vi.fn(async () => ({ entries: [] })),
+        },
+      };
+
+      const authStore = new GitHubAuthStore();
+      vi.spyOn(authStore, "resolveAuthDetailed").mockImplementation(async (host) => ({
+        auth: { host: host.toLowerCase(), token: "ghp_test", source: "pat" },
+        error: null,
+      }));
+
+      const monitor = new WorkspaceMonitor(
+        fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+        authStore,
+      );
+      monitor.updateSettings({
+        ...DEFAULT_HOST_SETTINGS,
+        githubToken: "ghp_test",
+        githubHost: "github.com",
+        pollIntervalSeconds: 60,
+        settleOnPrMerged: true,
+      });
+
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(100);
+
+      // Runtime PR #401 merges while sibling PR #402 stays OPEN
+      vi.setSystemTime(new Date("2026-12-10T12:00:30.000Z"));
+      wsRuntime.githubRuntime = {
+        refreshedAt: "2026-12-10T12:00:30.000Z",
+        pullRequest: {
+          number: 401,
+          url: prRuntime.url,
+          state: "merged",
+          isDraft: false,
+          isMerged: true,
+          checks: [],
+          checksStatus: null,
+          reviewDecision: null,
+          repoOwner: "org",
+          repoName: "repo",
+        },
+      };
+      workspaceListener?.({
+        kind: "upsert",
+        workspace: { ...wsRuntime, metadata: { ...(wsRuntime.metadata as Record<string, unknown>) } },
+      });
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(readWorkspaceSnooze(wsRuntime.metadata as Record<string, unknown>)).toBeNull();
+      expect(readSidebarState(wsRuntime.metadata as Record<string, unknown>).settled).toBe(false);
+      expect(readSidebarState(wsRuntime.metadata as Record<string, unknown>).woke?.summary).toBe(
+        "PR #401 merged",
+      );
+
+      // Periodic poll detects manual linked PR #403 merged while PR #404 stays OPEN
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(readWorkspaceSnooze(wsManual.metadata as Record<string, unknown>)).toBeNull();
+      expect(readSidebarState(wsManual.metadata as Record<string, unknown>).settled).toBe(false);
+      expect(readSidebarState(wsManual.metadata as Record<string, unknown>).woke?.summary).toBe(
+        "PR #403 merged",
+      );
+
+      await monitor.stop();
+    } finally {
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("isolates cross-host target snapshots and avoids order-dependent auto-settle on mixed merge/close", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+      const ghPr501 = parseGitHubUrl("https://github.com/org/repo/pull/501")!;
+      const ghePr501 = parseGitHubUrl("https://ghe.example.com/org/repo/pull/501")!;
+      const pr502 = parseGitHubUrl("https://github.com/org/repo/pull/502")!;
+      const pr503 = parseGitHubUrl("https://github.com/org/repo/pull/503")!;
+      const openBaseline = {
+        capturedAt: "2026-12-10T11:55:00.000Z",
+        prState: "OPEN",
+        updatedAt: "2026-12-10T11:50:00.000Z",
+        headSha: "sha-open",
+        lastCommentAt: "2026-12-10T11:50:00.000Z",
+        lastReviewAt: "2026-12-10T11:50:00.000Z",
+        checksState: null,
+      };
+
+      const makeWs = (id: string, targets: GitHubTarget[]) => ({
+        id,
+        name: id,
+        title: id,
+        projectId: "proj-1",
+        projectKind: "git" as const,
+        projectRootPath: "/tmp/repo",
+        workspaceDirectory: "/tmp/repo",
+        background: false,
+        archivingAt: null,
+        pinnedAt: null,
+        createdAt: "2026-12-10T10:00:00.000Z",
+        status: "done" as const,
+        statusEnteredAt: "2026-12-10T11:00:00.000Z",
+        lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+        activityAt: "2026-12-10T11:00:00.000Z",
+        metadata: {
+          [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE },
+          [SNOOZE_META_KEY]: {
+            mode: "github",
+            snoozedAt: "2026-12-10T11:55:00.000Z",
+            snoozedUntil: null,
+            github: {
+              target: targets[0]!,
+              targets: targets.map((target) => ({ target, baseline: openBaseline })),
+              triggers: DEFAULT_GITHUB_TRIGGERS,
+              baseline: openBaseline,
+              status: "watching",
+              checkRequestedAt: null,
+              lastError: null,
+            },
+          } satisfies WorkspaceSnooze,
+        } as Record<string, unknown>,
+      });
+
+      const wsCrossHost = makeWs("ws-cross-host", [ghPr501, ghePr501]);
+      // Mixed: #502 MERGED + #503 CLOSED with settleOnPrMerged=true, settleOnPrClosed=false
+      const wsMixed = makeWs("ws-mixed-order", [pr502, pr503]);
+      const wsById = new Map([
+        [wsCrossHost.id, wsCrossHost],
+        [wsMixed.id, wsMixed],
+      ]);
+
+      globalThis.fetch = vi.fn(async (url, init) => {
+        const endpoint = String(url);
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        const query = body.query ?? "";
+        const aliasMap: Record<string, unknown> = {};
+        const aliasRegex = /(t\d+):\s*pullRequest\(number:\s*(\d+)\)/g;
+        for (const match of query.matchAll(aliasRegex)) {
+          const alias = match[1]!;
+          const num = Number(match[2]);
+          let state = "OPEN";
+          if (endpoint.includes("api.github.com")) {
+            if (num === 501 || num === 502) state = "MERGED";
+            if (num === 503) state = "CLOSED";
+          }
+          aliasMap[alias] = {
+            state,
+            isDraft: false,
+            updatedAt: state === "OPEN" ? "2026-12-10T11:50:00.000Z" : "2026-12-10T12:01:00.000Z",
+            headRefOid: "sha-open",
+            comments: { totalCount: 0 },
+            reviews: { totalCount: 0 },
+            reviewThreads: { totalCount: 0 },
+          };
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              r0: aliasMap,
+              rateLimit: { remaining: 4900, resetAt: "2026-12-10T13:00:00.000Z" },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const fakePaseo = {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [wsCrossHost, wsMixed],
+            subscription: { release: async () => {} },
+          })),
+          subscribe: vi.fn(() => () => {}),
+          ref: vi.fn((id: string) => ({
+            setMetadata: vi.fn(async (patch: Record<string, unknown>) => {
+              const target = wsById.get(id)!;
+              target.metadata = { ...target.metadata, ...patch };
+            }),
+            setPinned: vi.fn(async () => {}),
+          })),
+        },
+        projects: {
+          list: vi.fn(async () => ({ projects: [] })),
+          subscribe: vi.fn(() => () => {}),
+        },
+        agents: {
+          list: vi.fn(async () => ({ entries: [] })),
+        },
+      };
+
+      const authStore = new GitHubAuthStore();
+      vi.spyOn(authStore, "resolveAuthDetailed").mockImplementation(async (host) => ({
+        auth: { host: host.toLowerCase(), token: "ghp_test", source: "gh" },
+        error: null,
+      }));
+
+      const monitor = new WorkspaceMonitor(
+        fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+        authStore,
+      );
+      monitor.updateSettings({
+        ...DEFAULT_HOST_SETTINGS,
+        githubToken: "",
+        githubHost: "github.com",
+        pollIntervalSeconds: 60,
+        settleOnPrMerged: true,
+        settleOnPrClosed: false,
+      });
+
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(60_500);
+
+      // Cross-host: github.com/org/repo#501 merged while ghe.example.com/org/repo#501 is still OPEN -> must wake, not settle!
+      expect(readSidebarState(wsCrossHost.metadata).settled).toBe(false);
+      expect(readSidebarState(wsCrossHost.metadata).woke?.summary).toBe("PR #501 merged");
+
+      // Mixed: #502 MERGED + #503 CLOSED while settleOnPrClosed=false -> must wake, not swallow #503's unmerged close!
+      expect(readSidebarState(wsMixed.metadata).settled).toBe(false);
+      expect(readSidebarState(wsMixed.metadata).woke?.summary).toBe("PR #502 merged");
 
       await monitor.stop();
     } finally {
