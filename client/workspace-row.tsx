@@ -1,8 +1,5 @@
 import type { PluginTheme, PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
-import {
-  useWorkspace,
-  type WorkspaceRef,
-} from "@getpaseo/plugin/client";
+import { type WorkspaceRef } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon } from "@getpaseo/plugin/client/ui";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
@@ -21,6 +18,7 @@ import { shouldRecedeWorkspace, type SidebarSection } from "../shared/sections";
 import { DEFAULT_CARD_DISPLAY, type CardDisplaySettings } from "../shared/settings";
 import { resolveSidebarTypography, type SidebarTypography } from "../shared/typography";
 import { DEFAULT_WORKING_EXIT_HOLD_MS } from "../shared/working-hold";
+import { useOverlaidWorkspace } from "./optimistic-workspace";
 import { RelativeAgeText, SnoozeBadgeText, WorkingDurationText } from "./time-labels";
 import {
   extractPressAnchor,
@@ -372,7 +370,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   readonly stickyReview?: boolean;
   readonly callbacks: WorkspaceRowCallbacks;
 }) {
-  const row = useWorkspace(reference, selectRowData);
+  const row = useOverlaidWorkspace(reference, selectRowData);
   const [hovered, setHovered] = useState(false);
 
   const { colors } = theme;

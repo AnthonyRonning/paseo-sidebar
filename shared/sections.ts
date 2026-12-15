@@ -478,6 +478,8 @@ export function createSidebarWorkspaceQuery(options: {
   readonly nowMs: number;
   readonly wakeOnAgentAttention?: boolean;
   readonly triageShelves?: boolean;
+  /** Applies local, not-yet-broadcast metadata writes before classifying. */
+  readonly overlay?: (snapshot: PluginWorkspaceSnapshot) => PluginWorkspaceSnapshot;
 }): {
   readonly where: (snapshot: PluginWorkspaceSnapshot) => boolean;
   readonly orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) => number;
@@ -489,8 +491,9 @@ export function createSidebarWorkspaceQuery(options: {
     const existing = cache.get(snapshot);
     if (existing) return existing;
 
-    const state = readSidebarState(snapshot.metadata);
-    const snooze = readWorkspaceSnooze(snapshot.metadata);
+    const metadata = options.overlay ? options.overlay(snapshot).metadata : snapshot.metadata;
+    const state = readSidebarState(metadata);
+    const snooze = readWorkspaceSnooze(metadata);
     const section = resolveWorkspaceSection({
       snapshot,
       state,

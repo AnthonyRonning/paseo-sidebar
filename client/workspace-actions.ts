@@ -9,6 +9,7 @@ import {
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
 } from "../shared/metadata";
+import { optimisticMetadata } from "../shared/optimistic-metadata";
 import { computeReorderAssignments } from "../shared/sections";
 
 type MetadataPatch = Record<string, unknown>;
@@ -18,9 +19,12 @@ async function writeMeta(
   ref: WorkspaceRef,
   patch: MetadataPatch,
 ): Promise<void> {
-  await paseo.workspaces
-    .ref(ref)
-    .setMetadata(patch as Parameters<ReturnType<PluginPaseoApi["workspaces"]["ref"]>["setMetadata"]>[0]);
+  // Show the change immediately; the store only catches up once the daemon broadcasts it.
+  await optimisticMetadata.write(ref.key, patch, () =>
+    paseo.workspaces
+      .ref(ref)
+      .setMetadata(patch as Parameters<ReturnType<PluginPaseoApi["workspaces"]["ref"]>["setMetadata"]>[0]),
+  );
 }
 
 export async function clearWorkspaceWoke(

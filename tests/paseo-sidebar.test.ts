@@ -51,6 +51,7 @@ import {
   shouldRecedeWorkspace,
   type SidebarGroupKey,
 } from "../shared/sections";
+import { createOptimisticMetadataStore } from "../shared/optimistic-metadata";
 import { DEFAULT_HOST_SETTINGS, sidebarLayoutSettings } from "../shared/settings";
 import {
   formatSnoozeBadge,
@@ -5632,5 +5633,117 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
       globalThis.fetch = originalFetch;
       vi.useRealTimers();
     }
+  });
+});
+
+describe("optimistic metadata overlay", () => {
+  function setup() {
+    let nowMs = 1_000;
+    const timers: Array<{ fn: () => void; at: number }> = [];
+    const store = createOptimisticMetadataStore({
+      ttlMs: 10_000,
+      now: () => nowMs,
+      setTimer: (fn, ms) => {
+        const timer = { fn, at: nowMs + ms };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimer: (handle) => {
+        const index = timers.indexOf(handle as (typeof timers)[number]);
+        if (index >= 0) timers.splice(index, 1);
+      },
+    });
+    const advance = (ms: number) => {
+      nowMs += ms;
+      for (const timer of [...timers]) {
+        if (timer.at <= nowMs) {
+          timers.splice(timers.indexOf(timer), 1);
+          timer.fn();
+        }
+      }
+    };
+    return { store, advance };
+  }
+
+  function deferred() {
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it("shows the write before the store catches up, then defers to the store", async () => {
+    const { store } = setup();
+    const before = { snooze: null, other: 1 };
+    const rpc = deferred();
+    const write = store.write("ws", { snooze: { mode: "time" } }, () => rpc.promise);
+
+    expect(store.apply("ws", before)).toEqual({ snooze: { mode: "time" }, other: 1 });
+    rpc.resolve();
+    await write;
+    // RPC answered but the broadcast has not arrived yet.
+    expect(store.apply("ws", before)).toEqual({ snooze: { mode: "time" }, other: 1 });
+    // Broadcast arrives with a later server-side change (e.g. baseline captured).
+    const after = { snooze: { mode: "time", status: "watching" }, other: 1 };
+    expect(store.apply("ws", after)).toBe(after);
+  });
+
+  it("does not let a key-ordered echo of the write count as divergence", () => {
+    const { store } = setup();
+    void store.write("ws", { s: { a: 1, b: 2 } }, () => new Promise(() => {}));
+    const echoed = { s: { b: 2, a: 1 } };
+    expect(store.apply("ws", echoed)).toBe(echoed);
+  });
+
+  it("rolls back when the write fails", async () => {
+    const { store } = setup();
+    const listener = vi.fn();
+    store.subscribe(listener);
+    const before = { snooze: null };
+    const write = store.write("ws", { snooze: { mode: "time" } }, () =>
+      Promise.reject(new Error("nope")),
+    );
+    expect(store.apply("ws", before)).not.toBe(before);
+    await expect(write).rejects.toThrow("nope");
+    expect(store.apply("ws", before)).toBe(before);
+    expect(store.hasEntry("ws")).toBe(false);
+    expect(listener).toHaveBeenCalled();
+  });
+
+  it("keeps the latest of stacked writes while earlier broadcasts arrive", async () => {
+    const { store } = setup();
+    const base = { snooze: null };
+    const first = deferred();
+    const second = deferred();
+    const w1 = store.write("ws", { snooze: { mode: "time" } }, () => first.promise);
+    store.apply("ws", base);
+    const w2 = store.write("ws", { snooze: null, state: { woke: null } }, () => second.promise);
+    first.resolve();
+    await w1;
+    // Broadcast for the first write arrives while the second is in flight.
+    const firstBroadcast = { snooze: { mode: "time" } };
+    expect(store.apply("ws", firstBroadcast)).toEqual({ state: { woke: null } });
+    second.resolve();
+    await w2;
+    expect(store.apply("ws", firstBroadcast)).toEqual({ state: { woke: null } });
+  });
+
+  it("expires entries the store never confirms", async () => {
+    const { store, advance } = setup();
+    const before = { snooze: null };
+    await store.write("ws", { snooze: { mode: "time" } }, async () => {});
+    expect(store.apply("ws", before)).not.toBe(before);
+    advance(10_000);
+    expect(store.hasEntry("ws")).toBe(false);
+    expect(store.apply("ws", before)).toBe(before);
+  });
+
+  it("treats null as removing the key", () => {
+    const { store } = setup();
+    void store.write("ws", { snooze: null }, () => new Promise(() => {}));
+    expect(store.apply("ws", { snooze: { mode: "time" }, x: 1 })).toEqual({ x: 1 });
   });
 });

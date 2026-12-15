@@ -85,7 +85,6 @@ export function SnoozeModal({
   const [dateStr, setDateStr] = useState("");
   const [timeStr, setTimeStr] = useState("09:00");
   const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
   const [measuredHeight, setMeasuredHeight] = useState(240);
 
   const initialTargetsSignature = initialTargets.map(gitHubTargetIdentity).join("|");
@@ -134,25 +133,22 @@ export function SnoozeModal({
     [open],
   );
 
-  const handleOneClickGitHub = useCallback(async () => {
+  const handleOneClickGitHub = useCallback(() => {
     if (initialTargets.length === 0) {
       setMode("custom");
       setCustomTab("github");
       return;
     }
-    setPending(true);
-    try {
-      await onSnoozeGitHub({
-        target: initialTargets[0]!,
-        targets: initialTargets,
-        triggers: defaultTriggers,
-        fallbackUntil: null,
-        saveTargetOverride: false,
-      });
-      onOpenChange(false);
-    } finally {
-      setPending(false);
-    }
+    // Close right away: the sidebar shows the snooze optimistically and
+    // errors surface as a toast.
+    onOpenChange(false);
+    void onSnoozeGitHub({
+      target: initialTargets[0]!,
+      targets: initialTargets,
+      triggers: defaultTriggers,
+      fallbackUntil: null,
+      saveTargetOverride: false,
+    });
   }, [initialTargets, defaultTriggers, onSnoozeGitHub, onOpenChange]);
 
   const handleAddUrls = useCallback(() => {
@@ -177,7 +173,7 @@ export function SnoozeModal({
     setError(null);
   }, []);
 
-  const handleConfirmGitHubCustom = useCallback(async () => {
+  const handleConfirmGitHubCustom = useCallback(() => {
     const trimmed = urlInput.trim();
     let finalTargets = watchedTargets;
     if (trimmed) {
@@ -212,19 +208,16 @@ export function SnoozeModal({
       finalTargets.length === 1 && (!detectedTarget || primary.url !== detectedTarget.url),
     );
     setError(null);
-    setPending(true);
-    try {
-      await onSnoozeGitHub({
-        target: primary,
-        targets: finalTargets,
-        triggers,
-        fallbackUntil: fallbackPreset?.snoozedUntil ?? null,
-        saveTargetOverride: saveOverride,
-      });
-      onOpenChange(false);
-    } finally {
-      setPending(false);
-    }
+    // Close right away: the sidebar shows the snooze optimistically and
+    // errors surface as a toast.
+    onOpenChange(false);
+    void onSnoozeGitHub({
+      target: primary,
+      targets: finalTargets,
+      triggers,
+      fallbackUntil: fallbackPreset?.snoozedUntil ?? null,
+      saveTargetOverride: saveOverride,
+    });
   }, [
     urlInput,
     watchedTargets,
@@ -236,7 +229,7 @@ export function SnoozeModal({
     onOpenChange,
   ]);
 
-  const handleConfirmCustomTime = useCallback(async () => {
+  const handleConfirmCustomTime = useCallback(() => {
     const resolved = resolveCustomSnooze(
       customTimeMode === "duration"
         ? { mode: "duration", amount: durationAmount, unit: durationUnit }
@@ -248,13 +241,10 @@ export function SnoozeModal({
       return;
     }
     setError(null);
-    setPending(true);
-    try {
-      await onSnoozeTime(resolved);
-      onOpenChange(false);
-    } finally {
-      setPending(false);
-    }
+    // Close right away: the sidebar shows the snooze optimistically and
+    // errors surface as a toast.
+    onOpenChange(false);
+    void onSnoozeTime(resolved);
   }, [customTimeMode, durationAmount, durationUnit, dateStr, timeStr, onSnoozeTime, onOpenChange]);
 
   const { colors } = theme;
@@ -270,7 +260,6 @@ export function SnoozeModal({
     <View style={{ gap: 1 }}>
       <SnoozeMenuItem
         label={ghLabel}
-        disabled={pending}
         theme={theme}
         onPress={handleOneClickGitHub}
       />
@@ -278,7 +267,6 @@ export function SnoozeModal({
       {initialTargets.length > 0 ? (
         <SnoozeMenuItem
           label="Watch multiple PRs / GitHub options..."
-          disabled={pending}
           theme={theme}
           onPress={() => {
             setCustomTab("github");
@@ -291,16 +279,12 @@ export function SnoozeModal({
         <SnoozeMenuItem
           key={preset.id}
           label={`${preset.label} (${preset.whenLabel})`}
-          disabled={pending}
           theme={theme}
-          onPress={async () => {
-            setPending(true);
-            try {
-              await onSnoozeTime(preset.snoozedUntil);
-              onOpenChange(false);
-            } finally {
-              setPending(false);
-            }
+          onPress={() => {
+            // Close right away: the sidebar shows the snooze optimistically and
+            // errors surface as a toast.
+            onOpenChange(false);
+            void onSnoozeTime(preset.snoozedUntil);
           }}
         />
       ))}
@@ -316,7 +300,6 @@ export function SnoozeModal({
 
       <SnoozeMenuItem
         label="Custom..."
-        disabled={pending}
         theme={theme}
         onPress={() => {
           setCustomTab("time");
@@ -559,7 +542,6 @@ export function SnoozeModal({
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
-                    disabled={pending}
                     onPress={handleConfirmCustomTime}
                     style={{
                       paddingHorizontal: 14,
@@ -575,7 +557,7 @@ export function SnoozeModal({
                         fontWeight: "600",
                       }}
                     >
-                      {pending ? "Snoozing…" : "Snooze"}
+                      Snooze
                     </Text>
                   </Pressable>
                 </View>
@@ -809,7 +791,6 @@ export function SnoozeModal({
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
-                    disabled={pending}
                     onPress={handleConfirmGitHubCustom}
                     style={{
                       paddingHorizontal: 14,
@@ -825,7 +806,7 @@ export function SnoozeModal({
                         fontWeight: "600",
                       }}
                     >
-                      {pending ? "Snoozing…" : "Snooze until activity"}
+                      Snooze until activity
                     </Text>
                   </Pressable>
                 </View>

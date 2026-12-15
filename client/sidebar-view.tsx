@@ -4,7 +4,6 @@ import {
   usePaseo,
   useRpc,
   useSettings,
-  useWorkspace,
   useWorkspaces,
   type PluginSidebarViewProps,
   type WorkspaceRef,
@@ -61,6 +60,8 @@ import {
   wakeWorkspace,
 } from "./workspace-actions";
 import { WorkspaceMenuModal } from "./workspace-menu-modal";
+import { optimisticMetadata } from "../shared/optimistic-metadata";
+import { overlayWorkspaceSnapshot, useOptimisticMetadataVersion, useOverlaidWorkspace } from "./optimistic-workspace";
 import { WorkspaceRow, type WorkspaceRowCallbacks } from "./workspace-row";
 import { webHoverProps, type MenuAnchorPoint } from "./web";
 
@@ -174,6 +175,9 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   } | null>(null);
   const [linkTargetRef, setLinkTargetRef] = useState<WorkspaceRef | null>(null);
 
+  // Re-run the query when local metadata writes start, land, or roll back.
+  const optimisticVersion = useOptimisticMetadataVersion();
+
   // Single unified collection query: computes all shelves + auxiliary groups in 1 pass & 1 subscription.
   const sidebarQuery = useMemo(
     () =>
@@ -181,8 +185,9 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
         nowMs,
         wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
         triageShelves,
+        overlay: overlayWorkspaceSnapshot,
       }),
-    [nowMs, hostValues.wakeOnAgentAttention, triageShelves],
+    [nowMs, hostValues.wakeOnAgentAttention, triageShelves, optimisticVersion],
   );
   const groups = useWorkspaces(sidebarQuery);
 
@@ -713,7 +718,7 @@ const SnoozeWakeScheduler = memo(function SnoozeWakeScheduler({
   readonly nowMs: number;
   readonly onWake: (nextNowMs: number) => void;
 }) {
-  const snoozeRaw = useWorkspace(reference, selectSnoozeRaw);
+  const snoozeRaw = useOverlaidWorkspace(reference, selectSnoozeRaw);
   const snooze = parseWorkspaceSnoozeValue(snoozeRaw);
   const untilMs = snooze?.snoozedUntil ? Date.parse(snooze.snoozedUntil) : Number.NaN;
 
@@ -737,7 +742,7 @@ const ActiveWokeClearer = memo(function ActiveWokeClearer({
   readonly reference: WorkspaceRef;
   readonly paseo: ReturnType<typeof usePaseo>;
 }) {
-  const stateRaw = useWorkspace(reference, selectSidebarStateRaw);
+  const stateRaw = useOverlaidWorkspace(reference, selectSidebarStateRaw);
   const state = parseSidebarStateValue(stateRaw);
 
   useEffect(() => {
@@ -802,7 +807,7 @@ const TitleErrorObserver = memo(function TitleErrorObserver({
   readonly reference: WorkspaceRef;
   readonly onError: (refKey: string, errorMessage: string | null) => void;
 }) {
-  const stateRaw = useWorkspace(reference, selectSidebarStateRaw);
+  const stateRaw = useOverlaidWorkspace(reference, selectSidebarStateRaw);
   const errorMessage = parseSidebarStateValue(stateRaw).regenerateTitleError;
 
   useEffect(() => {
@@ -837,7 +842,7 @@ function SnoozeModalHost({
   readonly runAction: (fn: () => Promise<void>) => Promise<void>;
   readonly onClose: () => void;
 }) {
-  const snapshot = useWorkspace(target.ref);
+  const snapshot = useOverlaidWorkspace(target.ref);
   const state = snapshot ? readSidebarState(snapshot.metadata) : DEFAULT_SIDEBAR_STATE;
   const pr = snapshot ? readWorkspacePr(snapshot.metadata) : null;
   const detectedTarget = snapshot ? resolveEffectiveGitHubTarget(state, pr) : null;
@@ -900,7 +905,7 @@ function WorkspaceMenuModalHost({
   readonly onOpenSnooze: (ref: WorkspaceRef, initialMode: SnoozeModalInitialMode) => void;
   readonly onOpenLinkModal: (ref: WorkspaceRef) => void;
 }) {
-  const snapshot = useWorkspace(target.ref);
+  const snapshot = useOverlaidWorkspace(target.ref);
   const canReorderSection =
     target.section === "pinned" ||
     target.section === "active" ||
@@ -928,7 +933,9 @@ function WorkspaceMenuModalHost({
         const ws = handle.current() ?? (await handle.refresh().catch(() => null));
         return {
           ref,
-          state: ws ? readSidebarState(ws.metadata) : DEFAULT_SIDEBAR_STATE,
+          state: ws
+            ? readSidebarState(optimisticMetadata.apply(ref.key, ws.metadata) ?? null)
+            : DEFAULT_SIDEBAR_STATE,
         };
       }),
     );
@@ -1129,7 +1136,7 @@ function LinkGitHubModalHost({
   readonly toast: ReturnType<typeof useToast>;
   readonly onClose: () => void;
 }) {
-  const snapshot = useWorkspace(targetRef);
+  const snapshot = useOverlaidWorkspace(targetRef);
   const state = snapshot ? readSidebarState(snapshot.metadata) : DEFAULT_SIDEBAR_STATE;
 
   return (
