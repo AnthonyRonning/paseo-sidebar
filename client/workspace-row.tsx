@@ -521,7 +521,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
       section === "snoozed" && snooze ? (
         <>
           <Icon
-            name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "BellOff"}
+            name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "Moon"}
             size={11}
             color={snoozeHasError ? colors.statusWarning : colors.foregroundMuted}
           />
@@ -995,7 +995,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
               )
             ) : null}
             <ActionIconButton
-              icon="BellOff"
+              icon="Moon"
               label={`Snooze ${row.title}`}
               color={colors.foregroundMuted}
               hoverBg={colors.surface2}

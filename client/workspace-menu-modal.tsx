@@ -284,7 +284,7 @@ export function WorkspaceMenuModal({
           onLayout={(e) => setSnoozeRowTop(Math.round(e.nativeEvent.layout.y))}
         >
           <MenuItem
-            icon="BellOff"
+            icon="Moon"
             label="Snooze"
             chevron
             active={useFloatingMenu && snoozeSubmenuOpen}
