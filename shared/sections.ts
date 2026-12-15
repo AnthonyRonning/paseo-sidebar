@@ -579,15 +579,34 @@ export function createSidebarWorkspaceQuery(options: {
   };
 }
 
+const ORDER_KEY_WIDTH = 8;
+const ORDER_KEY_STEP = 1000;
+const ORDER_KEY_MAX = 10 ** ORDER_KEY_WIDTH - 1;
+
+function parseOrderKey(key: string | null): number | null {
+  return key !== null && /^\d{8}$/.test(key) ? Number(key) : null;
+}
+
+function formatOrderKey(value: number): string {
+  return String(value).padStart(ORDER_KEY_WIDTH, "0");
+}
+
+type ReorderItem = { readonly key: string; readonly currentOrderKey: string | null };
+type ReorderAssignment = { readonly key: string; readonly orderKey: string };
+
 /**
- * Produce clean zero-padded lexicographical order keys for every row in a section
- * when moving one row up or down. Only returns rows whose key actually changed.
+ * Order keys for moving one row up or down a section, changing as few rows as
+ * possible. Every changed row is a metadata write that rebroadcasts the
+ * workspace to every client, so the moved row takes a key between its new
+ * neighbours instead of renumbering the section. Only rows that can't keep
+ * their key are changed (rows without a key that now sit below a keyed row);
+ * the whole section is renumbered only when a gap runs out of room.
  */
 export function computeReorderAssignments(
-  orderedItems: ReadonlyArray<{ readonly key: string; readonly currentOrderKey: string | null }>,
+  orderedItems: ReadonlyArray<ReorderItem>,
   fromIndex: number,
   toIndex: number,
-): Array<{ readonly key: string; readonly orderKey: string }> {
+): ReorderAssignment[] {
   if (
     fromIndex === toIndex ||
     fromIndex < 0 ||
@@ -602,10 +621,67 @@ export function computeReorderAssignments(
   if (!moved) return [];
   reordered.splice(toIndex, 0, moved);
 
-  const assignments: Array<{ readonly key: string; readonly orderKey: string }> = [];
+  return assignBetweenKeys(reordered, moved.key) ?? renumberAll(reordered);
+}
+
+function assignBetweenKeys(
+  reordered: ReadonlyArray<ReorderItem>,
+  movedKey: string,
+): ReorderAssignment[] | null {
+  // Keyless rows sort above keyed ones by their own fallback order, which
+  // removing the moved row doesn't change, so a leading run of them can stay.
+  let start = 0;
+  while (
+    start < reordered.length &&
+    reordered[start]!.key !== movedKey &&
+    reordered[start]!.currentOrderKey === null
+  ) {
+    start += 1;
+  }
+
+  const keepable = (item: ReorderItem, lower: number): boolean => {
+    if (item.key === movedKey) return false;
+    const value = parseOrderKey(item.currentOrderKey);
+    return value !== null && value > lower;
+  };
+
+  const assignments: ReorderAssignment[] = [];
+  let lower = 0;
+  let i = start;
+  while (i < reordered.length) {
+    const item = reordered[i]!;
+    if (keepable(item, lower)) {
+      lower = parseOrderKey(item.currentOrderKey)!;
+      i += 1;
+      continue;
+    }
+    // Rows i..next-1 all need new keys between `lower` and the next kept key.
+    let next = i + 1;
+    while (next < reordered.length && !keepable(reordered[next]!, lower)) next += 1;
+    const count = next - i;
+    const upper =
+      next < reordered.length ? parseOrderKey(reordered[next]!.currentOrderKey)! : null;
+    const spacing =
+      upper === null ? ORDER_KEY_STEP : Math.floor((upper - lower) / (count + 1));
+    if (spacing < 1) return null;
+    for (let m = 0; m < count; m += 1) {
+      const value = lower + spacing * (m + 1);
+      if (value > ORDER_KEY_MAX) return null;
+      const orderKey = formatOrderKey(value);
+      const row = reordered[i + m]!;
+      if (row.currentOrderKey !== orderKey) assignments.push({ key: row.key, orderKey });
+    }
+    lower += spacing * count;
+    i = next;
+  }
+  return assignments;
+}
+
+function renumberAll(reordered: ReadonlyArray<ReorderItem>): ReorderAssignment[] {
+  const assignments: ReorderAssignment[] = [];
   for (let i = 0; i < reordered.length; i += 1) {
     const item = reordered[i]!;
-    const orderKey = String((i + 1) * 1000).padStart(8, "0");
+    const orderKey = formatOrderKey((i + 1) * ORDER_KEY_STEP);
     if (item.currentOrderKey !== orderKey) {
       assignments.push({ key: item.key, orderKey });
     }

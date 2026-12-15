@@ -335,10 +335,65 @@ describe("Section classification & ordering", () => {
       1,
       0,
     );
-    expect(assignments).toEqual([
-      { key: "host-1:b", orderKey: "00001000" },
-      { key: "host-1:a", orderKey: "00002000" },
-    ]);
+    // Only the moved row is rewritten; it takes a key above its new neighbour.
+    expect(assignments).toEqual([{ key: "host-1:b", orderKey: "00000500" }]);
+  });
+
+  it("reorders by rewriting as few rows as possible while producing the requested order", () => {
+    // Mirrors the sidebar sort: keyless rows first in their fallback order, then by key.
+    const sortLikeSidebar = (
+      rows: ReadonlyArray<{ key: string; currentOrderKey: string | null; fallback: number }>,
+    ) =>
+      rows.slice().sort((a, b) => {
+        if (a.currentOrderKey === null || b.currentOrderKey === null) {
+          if (a.currentOrderKey !== b.currentOrderKey) return a.currentOrderKey === null ? -1 : 1;
+        } else if (a.currentOrderKey !== b.currentOrderKey) {
+          return a.currentOrderKey < b.currentOrderKey ? -1 : 1;
+        }
+        return a.fallback - b.fallback;
+      });
+
+    let seed = 42;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % n;
+    };
+
+    for (let trial = 0; trial < 300; trial += 1) {
+      const count = 2 + rand(7);
+      let rows = sortLikeSidebar(
+        Array.from({ length: count }, (_, i) => ({
+          key: `ws${i}`,
+          currentOrderKey: rand(3) === 0 ? null : String(1000 * (1 + rand(9))).padStart(8, "0"),
+          fallback: i,
+        })),
+      );
+      // Several moves in a row, so gaps shrink and keyless rows get mixed in.
+      for (let step = 0; step < 12; step += 1) {
+        const from = rand(rows.length);
+        const to = from + (rand(2) === 0 ? -1 : 1);
+        if (to < 0 || to >= rows.length) continue;
+        const expected = rows.map((r) => r.key);
+        expected.splice(to, 0, expected.splice(from, 1)[0]!);
+
+        const assignments = computeReorderAssignments(rows, from, to);
+        const byKey = new Map(assignments.map((a) => [a.key, a.orderKey]));
+        rows = sortLikeSidebar(
+          rows.map((r) => ({ ...r, currentOrderKey: byKey.get(r.key) ?? r.currentOrderKey })),
+        );
+        expect(rows.map((r) => r.key)).toEqual(expected);
+      }
+    }
+  });
+
+  it("writes one row per move in an already-arranged section", () => {
+    const rows = Array.from({ length: 20 }, (_, i) => ({
+      key: `ws${i}`,
+      currentOrderKey: String((i + 1) * 1000).padStart(8, "0"),
+    }));
+    expect(computeReorderAssignments(rows, 15, 14)).toHaveLength(1);
+    expect(computeReorderAssignments(rows, 0, 1)).toHaveLength(1);
+    expect(computeReorderAssignments(rows, 19, 18)).toHaveLength(1);
   });
 });
 
