@@ -376,22 +376,22 @@ export async function setManualGitHubTarget(
     state.githubTarget?.kind === target?.kind &&
     state.githubTarget?.url === target?.url &&
     state.githubTarget?.number === target?.number;
+  // Saving the same link would only rebroadcast the workspace to every client.
+  if (targetUnchanged) return;
   if (target && target.kind === "pr") {
-    if (!targetUnchanged) {
-      patch[PR_META_KEY] = {
-        number: target.number,
-        url: target.url,
-        state: "OPEN",
-        isDraft: false,
-        isMerged: false,
-        checksState: null,
-        reviewDecision: null,
-        repoOwner: target.owner,
-        repoName: target.repo,
-        isManualOverride: true,
-        stateChangedAt: null,
-      };
-    }
+    patch[PR_META_KEY] = {
+      number: target.number,
+      url: target.url,
+      state: "OPEN",
+      isDraft: false,
+      isMerged: false,
+      checksState: null,
+      reviewDecision: null,
+      repoOwner: target.owner,
+      repoName: target.repo,
+      isManualOverride: true,
+      stateChangedAt: null,
+    };
   } else {
     patch[PR_META_KEY] = null;
   }

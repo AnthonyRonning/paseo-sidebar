@@ -23,6 +23,7 @@ import {
   isSettledWorkspaceResumed,
   isWokeClearedByActivity,
 } from "../shared/sections";
+import { stableJson } from "../shared/optimistic-metadata";
 import { DEFAULT_HOST_SETTINGS, type SidebarHostValues } from "../shared/settings";
 import { isSnoozedWorkspaceResumed } from "../shared/snooze";
 import { runBounded } from "./async-utils";
@@ -86,6 +87,16 @@ export class WorkspaceMonitor {
   private readonly resumeStateInFlight = new Set<string>();
   private readonly unsnoozeInFlight = new Set<string>();
   private readonly locallySettledIds = new Set<string>();
+  /**
+   * Values this monitor wrote that the workspace store may not reflect yet,
+   * per workspace and metadata key. Lets `safeSetMetadata` skip writes that
+   * would not change anything; each skipped write saves a full workspace
+   * broadcast to every connected client.
+   */
+  private readonly unconfirmedWrites = new Map<
+    string,
+    Map<string, { readonly json: string; resolved: boolean }>
+  >();
   private readonly branchResolver = new BranchPrResolver();
 
   private readonly githubPoller: GitHubPoller;
@@ -253,6 +264,7 @@ export class WorkspaceMonitor {
 
   private onWorkspaceRemoved(workspaceId: string): void {
     this.workspaces.delete(workspaceId);
+    this.unconfirmedWrites.delete(workspaceId);
     this.githubPoller.clearWorkspace(workspaceId);
     this.lastTitleRegenHandled.delete(workspaceId);
     this.locallySettledIds.delete(workspaceId);
@@ -265,6 +277,7 @@ export class WorkspaceMonitor {
   private onWorkspaceUpsert(workspace: PaseoWorkspace): void {
     const previous = this.workspaces.get(workspace.id);
     this.workspaces.set(workspace.id, workspace);
+    this.confirmWrites(workspace);
     if (workspace.background || workspace.archivingAt != null) {
       this.githubPoller.clearSnoozeTracking(workspace.id);
       this.locallySettledIds.delete(workspace.id);
@@ -576,6 +589,7 @@ export class WorkspaceMonitor {
           target,
           runtimePr,
           workspace.githubRuntime?.refreshedAt ?? null,
+          currentMirrored,
         );
         if (!prSummariesEqual(currentMirrored, runtimeSummary)) {
           await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: runtimeSummary });
@@ -826,19 +840,71 @@ export class WorkspaceMonitor {
     }
   }
 
+  /**
+   * Forgets unconfirmed writes once the store shows them, or once any update
+   * arrives after the write resolved (that update already reflects it, even
+   * if a later write replaced the value).
+   */
+  private confirmWrites(workspace: PaseoWorkspace): void {
+    const pending = this.unconfirmedWrites.get(workspace.id);
+    if (!pending) return;
+    for (const [key, entry] of pending) {
+      if (entry.resolved || stableJson(workspace.metadata?.[key]) === entry.json) {
+        pending.delete(key);
+      }
+    }
+    if (pending.size === 0) this.unconfirmedWrites.delete(workspace.id);
+  }
+
   private async safeSetMetadata(
     workspaceId: string,
     patch: Record<string, unknown>,
   ): Promise<boolean> {
     if (this.disposed) return false;
+    const stored = this.workspaces.get(workspaceId)?.metadata;
+    let pending = this.unconfirmedWrites.get(workspaceId);
+    const changed: Record<string, unknown> = {};
+    const changedJson = new Map<string, string>();
+    for (const [key, value] of Object.entries(patch)) {
+      const json = stableJson(value);
+      const current = pending?.get(key)?.json ?? stableJson(stored?.[key]);
+      if (json === current) continue;
+      changed[key] = value;
+      changedJson.set(key, json);
+    }
+    if (changedJson.size === 0) return true;
+
+    if (!pending) {
+      pending = new Map();
+      this.unconfirmedWrites.set(workspaceId, pending);
+    }
+    const written = new Map<string, { readonly json: string; resolved: boolean }>();
+    for (const [key, json] of changedJson) {
+      const entry = { json, resolved: false };
+      pending.set(key, entry);
+      written.set(key, entry);
+    }
+    const settle = (ok: boolean) => {
+      const current = this.unconfirmedWrites.get(workspaceId);
+      if (!current) return;
+      for (const [key, entry] of written) {
+        if (current.get(key) !== entry) continue;
+        if (ok) entry.resolved = true;
+        else current.delete(key);
+      }
+      if (current.size === 0) this.unconfirmedWrites.delete(workspaceId);
+    };
+
     try {
       await this.paseo.workspaces
         .ref(workspaceId)
         .setMetadata(
-          patch as Parameters<ReturnType<PaseoApi["workspaces"]["ref"]>["setMetadata"]>[0],
+          changed as Parameters<ReturnType<PaseoApi["workspaces"]["ref"]>["setMetadata"]>[0],
         );
+      settle(true);
       return true;
     } catch (error) {
+      settle(false);
       logError(`Failed to write metadata for workspace ${workspaceId}`, error);
       return false;
     }

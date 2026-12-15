@@ -52,6 +52,8 @@ import {
   type SidebarGroupKey,
 } from "../shared/sections";
 import { createOptimisticMetadataStore } from "../shared/optimistic-metadata";
+import { GitHubPoller } from "../server/github-poller";
+import type { MonitorRuntimeContext } from "../server/monitor-types";
 import { DEFAULT_HOST_SETTINGS, sidebarLayoutSettings } from "../shared/settings";
 import {
   formatSnoozeBadge,
@@ -5745,5 +5747,188 @@ describe("optimistic metadata overlay", () => {
     const { store } = setup();
     void store.write("ws", { snooze: null }, () => new Promise(() => {}));
     expect(store.apply("ws", { snooze: { mode: "time" }, x: 1 })).toEqual({ x: 1 });
+  });
+});
+
+describe("WorkspaceMonitor metadata write dedupe", () => {
+  function createMonitor(failNext: { value: boolean }) {
+    const patches: Array<Record<string, unknown>> = [];
+    const fakePaseo = {
+      workspaces: {
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            if (failNext.value) {
+              failNext.value = false;
+              throw new Error("boom");
+            }
+            patches.push(patch);
+          },
+        }),
+      },
+    };
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+    );
+    const internals = monitor as unknown as {
+      workspaces: Map<string, { id: string; metadata: Record<string, unknown> }>;
+      safeSetMetadata(id: string, patch: Record<string, unknown>): Promise<boolean>;
+      onWorkspaceUpsert(ws: unknown): void;
+    };
+    return { monitor, internals, patches };
+  }
+
+  it("skips keys whose value is already stored or already written", async () => {
+    const { internals, patches } = createMonitor({ value: false });
+    internals.workspaces.set("ws", { id: "ws", metadata: { a: { x: 1, y: 2 }, b: 1 } });
+
+    // Same value in a different key order: nothing to write.
+    expect(await internals.safeSetMetadata("ws", { a: { y: 2, x: 1 } })).toBe(true);
+    expect(patches).toEqual([]);
+
+    // Only the changed key is sent.
+    await internals.safeSetMetadata("ws", { a: { x: 1, y: 2 }, b: 2 });
+    expect(patches).toEqual([{ b: 2 }]);
+
+    // Repeating before the store echoes the write is still a no-op.
+    await internals.safeSetMetadata("ws", { b: 2 });
+    expect(patches).toEqual([{ b: 2 }]);
+  });
+
+  it("forgets written values once an update arrives, and retries after a failure", async () => {
+    const failNext = { value: true };
+    const { internals, patches } = createMonitor(failNext);
+    internals.workspaces.set("ws", { id: "ws", metadata: { b: 1 } });
+
+    expect(await internals.safeSetMetadata("ws", { b: 2 })).toBe(false);
+    await internals.safeSetMetadata("ws", { b: 2 });
+    expect(patches).toEqual([{ b: 2 }]);
+
+    // A later update shows someone else changed the key back; writing again must go through.
+    const unconfirmed = (internals as unknown as { unconfirmedWrites: Map<string, unknown> })
+      .unconfirmedWrites;
+    (internals as unknown as { confirmWrites(ws: unknown): void }).confirmWrites({
+      id: "ws",
+      metadata: { b: 1 },
+    });
+    expect(unconfirmed.has("ws")).toBe(false);
+    internals.workspaces.set("ws", { id: "ws", metadata: { b: 1 } });
+    await internals.safeSetMetadata("ws", { b: 2 });
+    expect(patches).toEqual([{ b: 2 }, { b: 2 }]);
+  });
+});
+
+describe("GitHub poller multi-target error status", () => {
+  it("keeps one missing target's error instead of flipping status every poll", async () => {
+    const originalFetch = globalThis.fetch;
+    const live = parseGitHubUrl("https://github.com/acme/live/pull/1")!;
+    const gone = parseGitHubUrl("https://github.com/acme/gone/pull/2")!;
+    const updatedAt = "2026-12-01T00:00:00.000Z";
+    const baseline = {
+      capturedAt: updatedAt,
+      prState: "OPEN",
+      updatedAt,
+      headSha: "sha1",
+      lastCommentAt: updatedAt,
+      lastReviewAt: updatedAt,
+      checksState: null,
+    };
+
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const query = JSON.parse(String(init?.body)).query as string;
+      const data: Record<string, unknown> = {};
+      for (const block of query.split(/\n  (?=r\d+: repository)/).slice(1)) {
+        const repoMatch = /^(r\d+): repository\(owner: "[^"]+", name: "([^"]+)"\)/.exec(block)!;
+        if (repoMatch[2] === "gone") {
+          data[repoMatch[1]!] = null;
+          continue;
+        }
+        const repoNode: Record<string, unknown> = {};
+        for (const m of block.matchAll(/(t\d+): pullRequest/g)) {
+          repoNode[m[1]!] = {
+            state: "OPEN",
+            isDraft: false,
+            updatedAt,
+            mergedAt: null,
+            closedAt: null,
+            headRefOid: "sha1",
+            comments: { totalCount: 0 },
+            reviewThreads: { totalCount: 0 },
+            reviews: { totalCount: 0 },
+          };
+        }
+        data[repoMatch[1]!] = repoNode;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ data }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const workspace = {
+      id: "ws_multi",
+      projectRootPath: "/nonexistent",
+      workspaceDirectory: "/nonexistent",
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      metadata: {
+        [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, githubTargets: [live, gone] },
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: updatedAt,
+          snoozedUntil: null,
+          github: {
+            target: live,
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline,
+            targets: [
+              { target: live, baseline },
+              { target: gone, baseline },
+            ],
+            status: "watching",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+      } as Record<string, unknown>,
+    };
+    const workspaces = new Map<string, typeof workspace>([[workspace.id, workspace]]);
+    const snoozeWrites: unknown[] = [];
+    const ctx = {
+      authStore: new GitHubAuthStore(),
+      workspaces,
+      projects: new Map(),
+      isDisposed: () => false,
+      getSettings: () => ({ ...DEFAULT_HOST_SETTINGS, githubToken: "ghp_test_token" }),
+      isLocallySettled: () => false,
+      safeSetMetadata: async (id: string, patch: Record<string, unknown>) => {
+        if (SNOOZE_META_KEY in patch) snoozeWrites.push(patch[SNOOZE_META_KEY]);
+        const ws = workspaces.get(id)!;
+        ws.metadata = { ...ws.metadata, ...patch };
+        return true;
+      },
+      wakeWorkspace: async () => {},
+      settleWorkspace: async () => {},
+      evaluateAutoSettleForWorkspace: async () => {},
+      fetchActiveAgentsForAutoSettle: async () => null,
+      applyRateLimit: () => {},
+      scheduleGitHubPoll: () => {},
+    } as unknown as MonitorRuntimeContext;
+    const poller = new GitHubPoller(ctx) as unknown as {
+      pollGitHubTargets(): Promise<void>;
+      dispose?: () => void;
+    };
+
+    try {
+      for (let i = 0; i < 3; i += 1) await poller.pollGitHubTargets();
+      expect(snoozeWrites).toHaveLength(1);
+      expect(readWorkspaceSnooze(workspace.metadata)?.github?.status).toBe("error");
+      expect(readWorkspaceSnooze(workspace.metadata)?.github?.lastError).toBe("PR #2 not found");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

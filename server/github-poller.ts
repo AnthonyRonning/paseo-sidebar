@@ -261,9 +261,18 @@ export class GitHubPoller {
     target: GitHubTarget,
     runtimePr: RuntimePullRequest,
     refreshedAt: string | null,
+    previous?: WorkspacePrSummary | null,
   ): WorkspacePrSummary {
     const state = runtimePr.isMerged ? "MERGED" : runtimePr.state.toUpperCase();
     const isMerged = state === "MERGED";
+    // `refreshedAt` moves on every runtime refresh (and every daemon restart).
+    // Keep the first observed time so an unchanged merged/closed PR isn't rewritten.
+    const keepStateChangedAt =
+      previous?.stateChangedAt &&
+      previous.number === target.number &&
+      previous.url === target.url &&
+      previous.state === state &&
+      previous.isMerged === isMerged;
     return {
       number: target.number,
       url: target.url,
@@ -275,7 +284,12 @@ export class GitHubPoller {
       repoOwner: target.owner,
       repoName: target.repo,
       isManualOverride: true,
-      stateChangedAt: isMerged || state === "CLOSED" ? refreshedAt : null,
+      stateChangedAt:
+        isMerged || state === "CLOSED"
+          ? keepStateChangedAt
+            ? previous.stateChangedAt
+            : refreshedAt
+          : null,
     };
   }
 
@@ -332,12 +346,13 @@ export class GitHubPoller {
     const refreshedAt = workspace.githubRuntime?.refreshedAt ?? null;
     const manualPrPatch = snoozeMatchesManualPr(state, matchingWatch.target) && state.githubTarget
       ? (() => {
+          const existingPr = readWorkspacePr(workspace.metadata);
           const nextSummary = this.buildManualPrSummaryFromRuntime(
             state.githubTarget,
             runtimePr,
             refreshedAt,
+            existingPr,
           );
-          const existingPr = readWorkspacePr(workspace.metadata);
           return !prSummariesEqual(existingPr, nextSummary)
             ? { [PR_META_KEY]: nextSummary }
             : undefined;
@@ -1159,6 +1174,12 @@ export class GitHubPoller {
       const nowMs = Date.now();
       let hadTransportError = false;
       const resolvedWorkspaceIds = new Set<string>();
+      // A workspace's snooze has one status for all its targets, so errors and
+      // clears are collected across targets and hosts and settled after the pass.
+      // Writing them per target flips a multi-target snooze between "error" and
+      // "watching" on every poll when only one target is missing.
+      const erroredWorkspaceIds = new Set<string>();
+      const clearErrorCandidates = new Set<string>();
       await Promise.all(
         Array.from(byHost.entries(), async ([host, bucket]) => {
           if (this.ctx.isDisposed()) return;
@@ -1194,6 +1215,7 @@ export class GitHubPoller {
             readonly target: GitHubTarget;
             readonly isMultiTarget: boolean;
             readonly detailOptions: TargetDetailFetchOptions;
+            readonly previousMemory: ProbeMemoryState | undefined;
           }> = [];
           const stage2BaselineEntries: Array<{
             readonly entry: PendingBaselineEntry;
@@ -1246,17 +1268,24 @@ export class GitHubPoller {
             wsKeys.add(targetKey);
             const probe = probeResult.snapshots.get(targetKey);
             if (!probe) {
-              if (probeResult.missingKeys.has(targetKey) && entry.github.status !== "error") {
-                await this.ctx.safeSetMetadata(workspaceId, {
-                  [SNOOZE_META_KEY]: {
-                    ...entry.snooze,
-                    github: {
-                      ...entry.github,
-                      status: "error",
-                      lastError: `${target.kind === "pr" ? "PR" : "Issue"} #${target.number} not found`,
-                    },
-                  } satisfies WorkspaceSnooze,
-                });
+              if (probeResult.missingKeys.has(targetKey)) {
+                erroredWorkspaceIds.add(workspaceId);
+                const latestSnooze =
+                  readWorkspaceSnooze(this.ctx.workspaces.get(workspaceId)?.metadata) ??
+                  entry.snooze;
+                const lastError = `${target.kind === "pr" ? "PR" : "Issue"} #${target.number} not found`;
+                if (
+                  latestSnooze.github &&
+                  (latestSnooze.github.status !== "error" ||
+                    latestSnooze.github.lastError !== lastError)
+                ) {
+                  await this.ctx.safeSetMetadata(workspaceId, {
+                    [SNOOZE_META_KEY]: {
+                      ...latestSnooze,
+                      github: { ...latestSnooze.github, status: "error", lastError },
+                    } satisfies WorkspaceSnooze,
+                  });
+                }
               }
               continue;
             }
@@ -1288,17 +1317,7 @@ export class GitHubPoller {
             };
 
             const clearTransientErrorIfNeeded = async () => {
-              if (entry.github.status === "error") {
-                const latestSnooze = readWorkspaceSnooze(latestWorkspace.metadata) ?? entry.snooze;
-                if (latestSnooze.github) {
-                  await this.ctx.safeSetMetadata(workspaceId, {
-                    [SNOOZE_META_KEY]: {
-                      ...latestSnooze,
-                      github: { ...latestSnooze.github, status: "watching", lastError: null },
-                    } satisfies WorkspaceSnooze,
-                  });
-                }
-              }
+              clearErrorCandidates.add(workspaceId);
             };
 
             const nowIso = new Date().toISOString();
@@ -1371,6 +1390,7 @@ export class GitHubPoller {
               targetKey,
               target,
               isMultiTarget: entry.isMultiTarget,
+              previousMemory: previous,
               detailOptions: {
                 includeChecks: entry.github.triggers.checks || matchesManualPr,
                 includeComments: deltaPlan.includeComments,
@@ -1388,6 +1408,7 @@ export class GitHubPoller {
               stage2SnoozeTasks,
               stage2BaselineEntries,
               resolvedWorkspaceIds,
+              erroredWorkspaceIds,
             );
           }
 
@@ -1406,6 +1427,19 @@ export class GitHubPoller {
           }
         }),
       );
+
+      for (const workspaceId of clearErrorCandidates) {
+        if (this.ctx.isDisposed()) break;
+        if (erroredWorkspaceIds.has(workspaceId) || resolvedWorkspaceIds.has(workspaceId)) continue;
+        const latestSnooze = readWorkspaceSnooze(this.ctx.workspaces.get(workspaceId)?.metadata);
+        if (latestSnooze?.github?.status !== "error") continue;
+        await this.ctx.safeSetMetadata(workspaceId, {
+          [SNOOZE_META_KEY]: {
+            ...latestSnooze,
+            github: { ...latestSnooze.github, status: "watching", lastError: null },
+          } satisfies WorkspaceSnooze,
+        });
+      }
 
       this.consecutivePollErrors = hadTransportError ? this.consecutivePollErrors + 1 : 0;
     } catch (error) {
@@ -1433,12 +1467,14 @@ export class GitHubPoller {
       readonly target: GitHubTarget;
       readonly isMultiTarget: boolean;
       readonly detailOptions: TargetDetailFetchOptions;
+      readonly previousMemory?: ProbeMemoryState;
     }>,
     stage2BaselineEntries: ReadonlyArray<{
       readonly entry: PendingBaselineEntry;
       readonly options: TargetDetailFetchOptions;
     }>,
     resolvedWorkspaceIds: Set<string>,
+    erroredWorkspaceIds?: Set<string>,
   ): Promise<void> {
     const detailItemsByKey = new Map<string, DetailTargetBatchItem>();
     let anyTaskNeedsActor = false;
@@ -1513,6 +1549,15 @@ export class GitHubPoller {
     await runBounded(stage2SnoozeTasks, STARTUP_CONCURRENCY, async (task) => {
       if (this.ctx.isDisposed() || resolvedWorkspaceIds.has(task.workspaceId)) return;
       const detail = detailBatch.snapshots.get(task.targetKey) ?? null;
+      if (!detail) {
+        erroredWorkspaceIds?.add(task.workspaceId);
+        // The probe already advanced this target's memory. Roll it back so the
+        // next poll sees the same delta and retries, instead of dropping the
+        // activity that triggered this fetch.
+        const memKey = probeMemoryKey(task.workspaceId, task.target);
+        if (task.previousMemory) this.probeMemory.set(memKey, task.previousMemory);
+        else this.probeMemory.delete(memKey);
+      }
       const errorMessage = detail
         ? null
         : detailBatch.missingKeys.has(task.targetKey)
