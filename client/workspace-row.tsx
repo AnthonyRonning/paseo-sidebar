@@ -605,6 +605,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
                 <ActionIconButton
                   icon="Bell"
                   label={`Wake ${row.title}`}
+                  tooltip="Wake"
                   color={colors.foregroundMuted}
                   hoverBg={colors.surface2}
                   onPress={handleWake}
@@ -613,6 +614,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
                 <ActionIconButton
                   icon="Eye"
                   label={`Unhide ${row.title}`}
+                  tooltip="Unhide"
                   color={colors.foregroundMuted}
                   hoverBg={colors.surface2}
                   onPress={handleUnhide}
@@ -621,6 +623,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
                 <ActionIconButton
                   icon="RotateCcw"
                   label={`Un-settle ${row.title}`}
+                  tooltip="Un-settle"
                   color={colors.foregroundMuted}
                   hoverBg={colors.surface2}
                   onPress={handleUnsettle}
@@ -629,6 +632,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
               <ActionIconButton
                 icon="MoreHorizontal"
                 label={`Actions for ${row.title}`}
+                tooltip="More actions"
                 color={colors.foregroundMuted}
                 hoverBg={colors.surface2}
                 onPress={handleOpenMenuFromPress}
@@ -649,6 +653,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
                 <ActionIconButton
                   icon="MoreHorizontal"
                   label={`Actions for ${row.title}`}
+                  tooltip="More actions"
                   color={colors.foregroundMuted}
                   hoverBg={colors.surface2}
                   onPress={handleOpenMenuFromPress}
@@ -980,6 +985,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
                 <ActionIconButton
                   icon="Inbox"
                   label={`Move ${row.title} to Review`}
+                  tooltip="Move to Review"
                   color={colors.foregroundMuted}
                   hoverBg={colors.surface2}
                   onPress={handleMoveToReview}
@@ -988,6 +994,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
                 <ActionIconButton
                   icon="Flag"
                   label={`Move ${row.title} to Action`}
+                  tooltip="Move to Action"
                   color={colors.foregroundMuted}
                   hoverBg={colors.surface2}
                   onPress={handleMoveToAction}
@@ -997,6 +1004,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
             <ActionIconButton
               icon="Moon"
               label={`Snooze ${row.title}`}
+              tooltip="Snooze"
               color={colors.foregroundMuted}
               hoverBg={colors.surface2}
               onPress={handleSnooze}
@@ -1004,6 +1012,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
             <ActionIconButton
               icon="CheckCheck"
               label={`Settle ${row.title}`}
+              tooltip="Settle"
               color={colors.foregroundMuted}
               hoverBg={colors.surface2}
               onPress={handleSettle}
@@ -1011,6 +1020,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
             <ActionIconButton
               icon="MoreHorizontal"
               label={`Actions for ${row.title}`}
+              tooltip="More actions"
               color={colors.foregroundMuted}
               hoverBg={colors.surface2}
               onPress={handleOpenMenuFromPress}
@@ -1031,6 +1041,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
               <ActionIconButton
                 icon="MoreHorizontal"
                 label={`Actions for ${row.title}`}
+                tooltip="More actions"
                 color={colors.foregroundMuted}
                 hoverBg={colors.surface2}
                 onPress={handleOpenMenuFromPress}
@@ -1125,18 +1136,28 @@ const underlineTextStyle: TextStyle = {
 function ActionIconButton({
   icon,
   label,
+  tooltip,
   color,
   hoverBg,
   onPress,
 }: {
   readonly icon: string;
   readonly label: string;
+  readonly tooltip: string;
   readonly color: string;
   readonly hoverBg: string;
   readonly onPress: (event?: unknown) => void;
 }) {
+  const ref = useRef<View>(null);
+  useEffect(() => {
+    // On web the Pressable renders a DOM element; give it a native hover tooltip.
+    if (Platform.OS !== "web") return;
+    const node = ref.current as unknown as { setAttribute?: (name: string, value: string) => void } | null;
+    node?.setAttribute?.("title", tooltip);
+  }, [tooltip]);
   return (
     <Pressable
+      ref={ref}
       accessibilityRole="button"
       accessibilityLabel={label}
       hitSlop={4}
