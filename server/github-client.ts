@@ -274,8 +274,6 @@ function buildTargetDetailSelection(
     "mergedAt",
     "closedAt",
     "headRefOid",
-    "headRefName",
-    "baseRefName",
     "reviewDecision",
   ];
   if (includeCommits) {
@@ -285,7 +283,18 @@ function buildTargetDetailSelection(
           commit {
             oid
             committedDate
-            author { email user { __typename login } }${options.includeChecks ? "\n            statusCheckRollup { state }" : ""}
+            author { email user { __typename login } }
+          }
+        }
+      }`);
+  }
+  // Only the head commit's check rollup is used; selecting it on every
+  // fetched commit makes GitHub compute (and send) up to five rollups.
+  if (includeCommits && options.includeChecks) {
+    sections.push(`latestCommit: commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup { state }
           }
         }
       }`);
@@ -413,6 +422,11 @@ function parseTargetDetailNode(
 
   const commits: GitHubCommitEvent[] = [];
   let checksState: ChecksState | null = null;
+  const latestRollup = (
+    node.latestCommit as
+      | { nodes?: Array<{ commit?: { statusCheckRollup?: { state?: string } | null } }> }
+      | undefined
+  )?.nodes?.at(-1)?.commit?.statusCheckRollup?.state;
   for (const commitEdge of rawCommits) {
     const commit = commitEdge.commit;
     if (!commit) continue;
@@ -427,6 +441,7 @@ function parseTargetDetailNode(
       actor: parseActor(commit.author),
     });
   }
+  if (latestRollup) checksState = normalizeRollupState(latestRollup);
 
   return {
     target,

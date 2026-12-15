@@ -3771,6 +3771,16 @@ describe("Daemon polling, caching, and scheduling optimizations", () => {
         { comments: false, reviews: true, commits: true, checks: false, prState: false },
       ),
     ).toEqual({ kind: "none" });
+
+    // A push with the commits trigger off bumps updatedAt too, but is not a thread reply.
+    expect(
+      analyzeProbeDelta(
+        { ...baseProbe, headSha: "sha2", updatedAt: "2026-12-10T10:05:00.000Z" },
+        prev,
+        baseline,
+        { comments: true, reviews: true, commits: false, checks: false, prState: false },
+      ),
+    ).toEqual({ kind: "none" });
   });
 
   it("captures baselines in a single batched probe with exact thread counts and settles immediately on runtime PR merge", async () => {
@@ -5932,3 +5942,4 @@ describe("GitHub poller multi-target error status", () => {
     }
   });
 });
+

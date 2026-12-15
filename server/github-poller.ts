@@ -603,7 +603,7 @@ export class GitHubPoller {
           includeChecks: triggers.checks || matchesManualPr,
           includeComments: triggers.comments,
           includeReviews: target.kind === "pr" && triggers.reviews,
-          includeHeadSha: target.kind === "pr" && triggers.commits,
+          includeHeadSha: target.kind === "pr" && (triggers.commits || triggers.comments),
           includeReviewDecision: matchesManualPr,
         });
       }
@@ -1136,7 +1136,7 @@ export class GitHubPoller {
             includeChecks: (isPr && triggers.checks) || matchesManualPr,
             includeComments: triggers.comments,
             includeReviews: isPr && triggers.reviews,
-            includeHeadSha: isPr && triggers.commits,
+            includeHeadSha: isPr && (triggers.commits || triggers.comments),
             includeReviewDecision: matchesManualPr,
           });
         } else {
@@ -1148,7 +1148,7 @@ export class GitHubPoller {
             includeChecks: isPr && triggers.checks,
             includeComments: triggers.comments,
             includeReviews: isPr && triggers.reviews,
-            includeHeadSha: isPr && triggers.commits,
+            includeHeadSha: isPr && (triggers.commits || triggers.comments),
             includeReviewDecision: false,
           });
         }

@@ -186,9 +186,17 @@ export function analyzeProbeDelta(
   const commitsChanged = !isIssue && triggers.commits && probe.headSha !== previous.headSha;
   const checksChanged = !isIssue && triggers.checks && probe.checksState !== previous.checksState;
   const updatedChanged = probe.updatedAt !== previous.updatedAt;
+  // The head is probed whenever comments are watched, even if the commits
+  // trigger is off, so a push can be told apart from a thread reply.
+  const headMoved =
+    !isIssue &&
+    probe.headSha !== null &&
+    previous.headSha !== null &&
+    probe.headSha !== previous.headSha;
 
   // Replies inside an existing PR review thread bump `updatedAt` without changing
   // `reviewThreads.totalCount`, so fetch only `reviewThreads` when comments are watched.
+  // A push also bumps `updatedAt`; skip the (large) thread fetch when the head moved.
   const possibleThreadReply =
     !isIssue &&
     triggers.comments &&
@@ -197,6 +205,7 @@ export function analyzeProbeDelta(
     !threadsChanged &&
     !reviewsChanged &&
     !commitsChanged &&
+    !headMoved &&
     !stateChanged;
 
   const includeComments = commentsChanged;
