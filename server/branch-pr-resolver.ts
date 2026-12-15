@@ -119,9 +119,34 @@ interface CheckoutRemotesCacheEntry {
 const BRANCH_LOOKUP_CACHE_TTL_MS = 10 * 60_000;
 const MAX_BRANCH_CACHE_ENTRIES = 128;
 
+export interface BranchPrLookupInput {
+  readonly workspaceId: string;
+  readonly cwd: string;
+  readonly branch: string;
+  readonly host: string;
+  readonly baseOwner: string;
+  readonly baseRepo: string;
+  readonly closedPrNumber?: number | null;
+  readonly forceRefresh?: boolean;
+  /**
+   * Select each open PR's CI rollup (default true). Callers that only need
+   * merge state can skip it; those results stay out of the shared cache.
+   */
+  readonly includeChecks?: boolean;
+  readonly authStore: GitHubAuthStore;
+  readonly settings: SidebarHostValues;
+  readonly nowMs?: number;
+}
+
+export interface BranchPrLookupResult {
+  readonly pr: BranchPrCandidate | null;
+  /** True when the GitHub request failed, as opposed to finding no PR. */
+  readonly failed: boolean;
+}
+
 export class BranchPrResolver {
   private readonly cache = new Map<string, BranchLookupCacheEntry>();
-  private readonly inFlight = new Map<string, Promise<BranchPrCandidate | null>>();
+  private readonly inFlight = new Map<string, Promise<BranchPrLookupResult>>();
   private readonly remotesCache = new Map<string, CheckoutRemotesCacheEntry>();
 
   clearForWorkspace(workspaceId: string): void {
@@ -182,24 +207,18 @@ export class BranchPrResolver {
    * Queries OPEN PRs separately from CLOSED/MERGED PRs before slicing so closed attempts
    * can never push an open PR out of the window.
    */
-  async resolvePreferredPr(input: {
-    readonly workspaceId: string;
-    readonly cwd: string;
-    readonly branch: string;
-    readonly host: string;
-    readonly baseOwner: string;
-    readonly baseRepo: string;
-    readonly closedPrNumber?: number | null;
-    readonly forceRefresh?: boolean;
-    readonly authStore: GitHubAuthStore;
-    readonly settings: SidebarHostValues;
-    readonly nowMs?: number;
-  }): Promise<BranchPrCandidate | null> {
+  async resolvePreferredPr(input: BranchPrLookupInput): Promise<BranchPrCandidate | null> {
+    return (await this.lookupPreferredPr(input)).pr;
+  }
+
+  /** Like `resolvePreferredPr`, but tells a failed request apart from "no PR". */
+  async lookupPreferredPr(input: BranchPrLookupInput): Promise<BranchPrLookupResult> {
     const nowMs = input.nowMs ?? Date.now();
-    const cacheKey = `${input.workspaceId}:${input.branch}:${input.closedPrNumber ?? "none"}`;
+    const includeChecks = input.includeChecks !== false;
+    const cacheKey = `${input.workspaceId}:${input.branch}:${input.closedPrNumber ?? "none"}${includeChecks ? "" : ":nochecks"}`;
     const cached = this.cache.get(cacheKey);
     if (!input.forceRefresh && cached && nowMs - cached.resolvedAtMs < BRANCH_LOOKUP_CACHE_TTL_MS) {
-      return cached.pr;
+      return { pr: cached.pr, failed: false };
     }
 
     const existing = this.inFlight.get(cacheKey);
@@ -207,101 +226,107 @@ export class BranchPrResolver {
       return existing;
     }
 
-    const promise = (async () => {
-      const { primaryOwner, allowedOwners } = await this.resolveCheckoutOwners(
-        input.cwd,
-        input.host,
-        input.baseOwner,
-        nowMs,
-      );
-
-      const openPrFields = `number url state isDraft updatedAt headRefOid headRefName baseRefName reviewDecision headRepositoryOwner { login } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
-      const closedPrFields = `number url state isDraft updatedAt headRefOid headRefName baseRefName headRepositoryOwner { login }`;
-      const query = `query {
-  rateLimit { remaining resetAt }
-  repository(owner: ${gqlStr(input.baseOwner)}, name: ${gqlStr(input.baseRepo)}) {
-    openPrs: pullRequests(headRefName: ${gqlStr(input.branch)}, states: [OPEN], last: 20) {
-      nodes { ${openPrFields} }
-    }
-    closedPrs: pullRequests(headRefName: ${gqlStr(input.branch)}, states: [MERGED, CLOSED], last: 5) {
-      nodes { ${closedPrFields} }
-    }
-  }
-}`;
-
-      const result = await runGraphQL(input.host, query, input.authStore, input.settings);
-      if (result.error || !result.data) {
-        return null;
-      }
-
-      const repoNode = result.data.repository as
-        | {
-            openPrs?: { nodes?: Array<Record<string, unknown>> };
-            closedPrs?: { nodes?: Array<Record<string, unknown>> };
-          }
-        | null
-        | undefined;
-
-      const rawNodes = [
-        ...(repoNode?.openPrs?.nodes ?? []),
-        ...(repoNode?.closedPrs?.nodes ?? []),
-      ];
-
-      const candidates: BranchPrCandidate[] = [];
-      for (const node of rawNodes) {
-        const number = Number(node.number);
-        const url = safeOptionalUrl(node.url);
-        const state = String(node.state ?? "").toUpperCase();
-        if (
-          !Number.isInteger(number) ||
-          number <= 0 ||
-          !url ||
-          (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED")
-        ) {
-          continue;
-        }
-        const commitNodes = (
-          node.commits as
-            | { nodes?: Array<{ commit?: { statusCheckRollup?: { state?: string } | null } }> }
-            | undefined
-        )?.nodes;
-        const rollup = commitNodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
-        const headOwner =
-          (node.headRepositoryOwner as { login?: string } | null | undefined)?.login ?? null;
-        candidates.push({
-          number,
-          url,
-          state,
-          isDraft: Boolean(node.isDraft),
-          updatedAt: typeof node.updatedAt === "string" ? node.updatedAt : "",
-          headRefOid: typeof node.headRefOid === "string" ? node.headRefOid : null,
-          headRefName: typeof node.headRefName === "string" ? node.headRefName : null,
-          baseRefName: typeof node.baseRefName === "string" ? node.baseRefName : null,
-          headRepositoryOwner: headOwner,
-          checksState: normalizeRollupState(rollup),
-          reviewDecision: normalizeReviewDecision(
-            typeof node.reviewDecision === "string" ? node.reviewDecision : null,
-          ),
-        });
-      }
-
-      const selected = selectPreferredBranchPr(candidates, { primaryOwner, allowedOwners });
-      setBoundedTimedMapEntry(
-        this.cache,
-        cacheKey,
-        { resolvedAtMs: nowMs, pr: selected },
-        nowMs,
-        BRANCH_LOOKUP_CACHE_TTL_MS,
-        MAX_BRANCH_CACHE_ENTRIES,
-      );
-      return selected;
-    })().finally(() => {
+    const promise = this.fetchPreferredPr(input, includeChecks, cacheKey, nowMs).finally(() => {
       if (this.inFlight.get(cacheKey) === promise) {
         this.inFlight.delete(cacheKey);
       }
     });
-
     this.inFlight.set(cacheKey, promise);
     return promise;
+  }
+
+  private async fetchPreferredPr(
+    input: BranchPrLookupInput,
+    includeChecks: boolean,
+    cacheKey: string,
+    nowMs: number,
+  ): Promise<BranchPrLookupResult> {
+    const { primaryOwner, allowedOwners } = await this.resolveCheckoutOwners(
+      input.cwd,
+      input.host,
+      input.baseOwner,
+      nowMs,
+    );
+
+    const openPrFields = `number url state isDraft updatedAt headRefOid headRefName baseRefName reviewDecision headRepositoryOwner { login }${includeChecks ? " commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }" : ""}`;
+    const closedPrFields = `number url state isDraft updatedAt headRefOid headRefName baseRefName headRepositoryOwner { login }`;
+    const query = `query {
+rateLimit { remaining resetAt }
+repository(owner: ${gqlStr(input.baseOwner)}, name: ${gqlStr(input.baseRepo)}) {
+  openPrs: pullRequests(headRefName: ${gqlStr(input.branch)}, states: [OPEN], last: 20) {
+    nodes { ${openPrFields} }
+  }
+  closedPrs: pullRequests(headRefName: ${gqlStr(input.branch)}, states: [MERGED, CLOSED], last: 5) {
+    nodes { ${closedPrFields} }
+  }
+}
+}`;
+
+    const result = await runGraphQL(input.host, query, input.authStore, input.settings);
+    if (result.error || !result.data) {
+      return { pr: null, failed: true };
+    }
+
+    const repoNode = result.data.repository as
+      | {
+          openPrs?: { nodes?: Array<Record<string, unknown>> };
+          closedPrs?: { nodes?: Array<Record<string, unknown>> };
+        }
+      | null
+      | undefined;
+
+    const rawNodes = [
+      ...(repoNode?.openPrs?.nodes ?? []),
+      ...(repoNode?.closedPrs?.nodes ?? []),
+    ];
+
+    const candidates: BranchPrCandidate[] = [];
+    for (const node of rawNodes) {
+      const number = Number(node.number);
+      const url = safeOptionalUrl(node.url);
+      const state = String(node.state ?? "").toUpperCase();
+      if (
+        !Number.isInteger(number) ||
+        number <= 0 ||
+        !url ||
+        (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED")
+      ) {
+        continue;
+      }
+      const commitNodes = (
+        node.commits as
+          | { nodes?: Array<{ commit?: { statusCheckRollup?: { state?: string } | null } }> }
+          | undefined
+      )?.nodes;
+      const rollup = commitNodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
+      const headOwner =
+        (node.headRepositoryOwner as { login?: string } | null | undefined)?.login ?? null;
+      candidates.push({
+        number,
+        url,
+        state,
+        isDraft: Boolean(node.isDraft),
+        updatedAt: typeof node.updatedAt === "string" ? node.updatedAt : "",
+        headRefOid: typeof node.headRefOid === "string" ? node.headRefOid : null,
+        headRefName: typeof node.headRefName === "string" ? node.headRefName : null,
+        baseRefName: typeof node.baseRefName === "string" ? node.baseRefName : null,
+        headRepositoryOwner: headOwner,
+        checksState: normalizeRollupState(rollup),
+        reviewDecision: normalizeReviewDecision(
+          typeof node.reviewDecision === "string" ? node.reviewDecision : null,
+        ),
+      });
+    }
+
+    const selected = selectPreferredBranchPr(candidates, { primaryOwner, allowedOwners });
+    setBoundedTimedMapEntry(
+      this.cache,
+      cacheKey,
+      { resolvedAtMs: nowMs, pr: selected },
+      nowMs,
+      BRANCH_LOOKUP_CACHE_TTL_MS,
+      MAX_BRANCH_CACHE_ENTRIES,
+    );
+    return { pr: selected, failed: false };
   }
 }

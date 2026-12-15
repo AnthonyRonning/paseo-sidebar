@@ -53,6 +53,7 @@ import {
 } from "../shared/sections";
 import { createOptimisticMetadataStore } from "../shared/optimistic-metadata";
 import { GitHubPoller } from "../server/github-poller";
+import { AutoArchiveRunner } from "../server/auto-archive-runner";
 import type { MonitorRuntimeContext } from "../server/monitor-types";
 import { DEFAULT_HOST_SETTINGS, sidebarLayoutSettings } from "../shared/settings";
 import {
@@ -2253,9 +2254,41 @@ describe("Auto-archive settled worktrees (guards & rules)", () => {
       const wtShared = await fixture.addWorktree("wt-shared", "feat/shared");
 
       // Mock GitHub GraphQL for squash-merged PR checks
+      const mergedPrNodes: Record<number, Record<string, unknown>> = {
+        102: {
+          state: "MERGED",
+          headRefName: "feat/squashed",
+          baseRefName: "main",
+          headRefOid: squashedHeadSha,
+        },
+        103: {
+          state: "MERGED",
+          headRefName: "feat/unpushed",
+          baseRefName: "main",
+          headRefOid: pushedSha,
+        },
+      };
       globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
         const q = body.query ?? "";
+        // Batched, repo-grouped merge-info query (`r0: repository { t0: pullRequest ... }`).
+        if (/r\d+: repository/.test(q)) {
+          const data: Record<string, unknown> = {};
+          for (const block of q.split(/\n  (?=r\d+: repository)/).slice(1)) {
+            const repoAlias = /^(r\d+):/.exec(block)![1]!;
+            const repoNode: Record<string, unknown> = {};
+            for (const m of block.matchAll(/(m\d+): pullRequest\(number: (\d+)\)/g)) {
+              repoNode[m[1]!] = mergedPrNodes[Number(m[2])] ?? null;
+            }
+            data[repoAlias] = repoNode;
+          }
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => ({ data }),
+          } as unknown as Response;
+        }
         if (q.includes("pullRequest(number: 102)")) {
           return {
             ok: true,
@@ -5998,3 +6031,67 @@ describe("GitHub poller multi-target error status", () => {
   });
 });
 
+
+describe("Auto-archive branch PR lookup cache", () => {
+  function setup(results: Array<{ pr: unknown; failed: boolean }>) {
+    const calls: Array<Record<string, unknown>> = [];
+    const ctx = {
+      authStore: new GitHubAuthStore(),
+      getSettings: () => DEFAULT_HOST_SETTINGS,
+      branchResolver: {
+        lookupPreferredPr: async (input: Record<string, unknown>) => {
+          calls.push(input);
+          return results.shift() ?? { pr: null, failed: false };
+        },
+      },
+    } as unknown as MonitorRuntimeContext;
+    const runner = new AutoArchiveRunner(ctx) as unknown as {
+      resolvePrMergeState(
+        workspace: unknown,
+        state: unknown,
+        worktreePath: string,
+        branch: string,
+        integrated: boolean,
+        headSha: string,
+      ): Promise<{ state: string } | null>;
+    };
+    const workspace = {
+      id: "ws",
+      metadata: {},
+      gitRuntime: { remoteUrl: "https://github.com/org/repo.git" },
+      githubRuntime: null,
+    };
+    const resolve = (headSha: string) =>
+      runner.resolvePrMergeState(workspace, DEFAULT_SIDEBAR_STATE, "/wt", "feat/x", false, headSha);
+    return { calls, resolve };
+  }
+
+  it("reuses a no-PR answer until the branch moves, and never caches failures", async () => {
+    const { calls, resolve } = setup([
+      { pr: null, failed: true },
+      { pr: null, failed: false },
+    ]);
+    expect(await resolve("sha1")).toBeNull();
+    expect(await resolve("sha1")).toBeNull(); // failure was not cached: asks again
+    expect(await resolve("sha1")).toBeNull(); // "no PR" is cached
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.includeChecks).toBe(false);
+
+    await resolve("sha2"); // new commit: look again
+    expect(calls).toHaveLength(3);
+  });
+
+  it("keeps a merged answer", async () => {
+    const merged = {
+      number: 7,
+      state: "MERGED",
+      headRefName: "feat/x",
+      baseRefName: "main",
+      headRefOid: "sha1",
+    };
+    const { calls, resolve } = setup([{ pr: merged, failed: false }]);
+    expect((await resolve("sha1"))?.state).toBe("MERGED");
+    expect((await resolve("sha1"))?.state).toBe("MERGED");
+    expect(calls).toHaveLength(1);
+  });
+});

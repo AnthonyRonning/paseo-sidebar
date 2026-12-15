@@ -49,6 +49,14 @@ const REPO_BRANCH_CACHE_TTL_MS = 10 * 60_000;
 const DEFAULT_REF_FETCH_COOLDOWN_MS = 2 * 60_000;
 const MAX_REPO_CACHE_ENTRIES = 64;
 const MAX_MERGED_PR_CACHE_ENTRIES = 256;
+/**
+ * How long a branch PR lookup that found no merged PR is reused. Sweeps run
+ * hourly (and on every settle), so this skips most repeat lookups. A new
+ * commit on the branch changes the cache key, and a merged result is kept
+ * for good.
+ */
+const BRANCH_LOOKUP_TTL_MS = 3 * 60 * 60_000;
+const MAX_BRANCH_LOOKUP_CACHE_ENTRIES = 256;
 
 type DirectPrTarget = Pick<GitHubTarget, "host" | "owner" | "repo" | "number">;
 
@@ -115,6 +123,10 @@ export class AutoArchiveRunner {
   >();
   private readonly lastDefaultRefFetchMs = new Map<string, number>();
   private readonly mergedPrInfoCache = new Map<string, PrMergeInfo>();
+  private readonly branchLookupCache = new Map<
+    string,
+    { readonly resolvedAtMs: number; readonly info: PrMergeInfo | null }
+  >();
 
   private autoArchiveTimer: TimerHandle | null = null;
   private autoArchiveSweepPromise: Promise<void> | null = null;
@@ -268,18 +280,26 @@ export class AutoArchiveRunner {
     worktreePath: string,
     branch: string,
     integrated: boolean,
-    prefetchedMergeInfo?: ReadonlyMap<string, PrMergeInfo>,
+    headSha: string,
+    prefetch?: {
+      readonly mergeInfo: ReadonlyMap<string, PrMergeInfo>;
+      /** Keys the batch asked for; a miss there means it failed or the PR is gone. */
+      readonly attemptedKeys: ReadonlySet<string>;
+    },
   ): Promise<VerifiedPrMergeState | null> {
     const settings = this.ctx.getSettings();
     if (state.githubTarget) {
       if (state.githubTarget.kind !== "pr") return null;
       const cached = this.getCachedMergedPrInfo(state.githubTarget);
       if (cached) return cached;
-      const prefetched = prefetchedMergeInfo?.get(prMergeCacheKey(state.githubTarget));
+      const key = prMergeCacheKey(state.githubTarget);
+      const prefetched = prefetch?.mergeInfo.get(key);
       if (prefetched) {
         this.setCachedMergedPrInfo(state.githubTarget, prefetched);
         return prefetched;
       }
+      // Don't retry one request per workspace when the batch just failed.
+      if (prefetch?.attemptedKeys.has(key)) return null;
       const fresh = await fetchPrMergeInfo(state.githubTarget, this.ctx.authStore, settings);
       if (fresh) this.setCachedMergedPrInfo(state.githubTarget, fresh);
       return fresh;
@@ -300,15 +320,18 @@ export class AutoArchiveRunner {
       if (parsed && parsed.kind === "pr") {
         const cached = this.getCachedMergedPrInfo(parsed);
         if (cached) return cached;
-        const prefetched = prefetchedMergeInfo?.get(prMergeCacheKey(parsed));
+        const key = prMergeCacheKey(parsed);
+        const prefetched = prefetch?.mergeInfo.get(key);
         if (prefetched) {
           this.setCachedMergedPrInfo(parsed, prefetched);
           return prefetched;
         }
-        const fresh = await fetchPrMergeInfo(parsed, this.ctx.authStore, settings);
-        if (fresh) {
-          this.setCachedMergedPrInfo(parsed, fresh);
-          return fresh;
+        if (!prefetch?.attemptedKeys.has(key)) {
+          const fresh = await fetchPrMergeInfo(parsed, this.ctx.authStore, settings);
+          if (fresh) {
+            this.setCachedMergedPrInfo(parsed, fresh);
+            return fresh;
+          }
         }
       }
     }
@@ -325,7 +348,21 @@ export class AutoArchiveRunner {
     const baseRepo = parsedFromPr?.repo ?? mirroredPr?.repoName ?? parsedFromRemote?.repo ?? null;
     if (!host || !baseOwner || !baseRepo) return null;
 
-    const preferred = await this.ctx.branchResolver.resolvePreferredPr({
+    // Every sweep (hourly, plus each settle) would otherwise search GitHub for
+    // this branch's PRs again. Reuse the answer until the branch gets a new
+    // commit; a merged result never changes, anything else expires.
+    const lookupKey = `${workspace.id}\0${host.toLowerCase()}/${baseOwner.toLowerCase()}/${baseRepo.toLowerCase()}\0${branch}\0${headSha}`;
+    const nowMs = Date.now();
+    const cachedLookup = this.branchLookupCache.get(lookupKey);
+    if (
+      cachedLookup &&
+      (cachedLookup.info?.state === "MERGED" ||
+        nowMs - cachedLookup.resolvedAtMs < BRANCH_LOOKUP_TTL_MS)
+    ) {
+      return cachedLookup.info;
+    }
+
+    const lookup = await this.ctx.branchResolver.lookupPreferredPr({
       workspaceId: workspace.id,
       cwd: worktreePath,
       branch,
@@ -333,20 +370,33 @@ export class AutoArchiveRunner {
       baseOwner,
       baseRepo,
       forceRefresh: true,
+      // Only merge state matters here; skip CI rollups on every open PR.
+      includeChecks: false,
       authStore: this.ctx.authStore,
       settings,
     });
-    if (!preferred) return null;
-    const result: PrMergeInfo = {
-      state: preferred.state,
-      headRefName: preferred.headRefName ?? null,
-      baseRefName: preferred.baseRefName ?? null,
-      headRefOid: preferred.headRefOid,
-    };
-    this.setCachedMergedPrInfo(
-      { host, owner: baseOwner, repo: baseRepo, number: preferred.number },
-      result,
+    if (lookup.failed) return null;
+    const preferred = lookup.pr;
+    const result: PrMergeInfo | null = preferred
+      ? {
+          state: preferred.state,
+          headRefName: preferred.headRefName ?? null,
+          baseRefName: preferred.baseRefName ?? null,
+          headRefOid: preferred.headRefOid,
+        }
+      : null;
+    setBoundedMapEntry(
+      this.branchLookupCache,
+      lookupKey,
+      { resolvedAtMs: nowMs, info: result },
+      MAX_BRANCH_LOOKUP_CACHE_ENTRIES,
     );
+    if (preferred && result) {
+      this.setCachedMergedPrInfo(
+        { host, owner: baseOwner, repo: baseRepo, number: preferred.number },
+        result,
+      );
+    }
     return result;
   }
 
@@ -596,10 +646,12 @@ export class AutoArchiveRunner {
       }
 
       const prefetchedMergeInfo = new Map<string, PrMergeInfo>();
+      const attemptedKeys = new Set<string>();
       if (batchByHost.size > 0) {
         await Promise.all(
           Array.from(batchByHost.entries(), async ([host, itemsMap]) => {
             if (this.ctx.isDisposed()) return;
+            for (const key of itemsMap.keys()) attemptedKeys.add(key);
             const batchResult = await fetchPrMergeInfoBatch(
               host,
               Array.from(itemsMap.values()),
@@ -626,7 +678,8 @@ export class AutoArchiveRunner {
             candidate.safetyRealPath,
             candidate.expectedBranch,
             false,
-            prefetchedMergeInfo,
+            candidate.headSha,
+            { mergeInfo: prefetchedMergeInfo, attemptedKeys },
           );
           if (prMergeState?.state === "MERGED") {
             if (
@@ -673,7 +726,8 @@ export class AutoArchiveRunner {
             candidate.safetyRealPath,
             candidate.expectedBranch,
             integrated,
-            prefetchedMergeInfo,
+            candidate.headSha,
+            { mergeInfo: prefetchedMergeInfo, attemptedKeys },
           );
           if (
             isPullRequestVerifiedMerged(prMergeState, {
