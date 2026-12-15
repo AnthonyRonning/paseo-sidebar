@@ -3,6 +3,7 @@ import type {
   PluginNotifications,
 } from "@getpaseo/plugin/server";
 import {
+  compactMetadataPatch,
   getGitHubSnoozeWatches,
   hasPendingGitHubBaselines,
   ICON_META_KEY,
@@ -861,6 +862,7 @@ export class WorkspaceMonitor {
     patch: Record<string, unknown>,
   ): Promise<boolean> {
     if (this.disposed) return false;
+    patch = compactMetadataPatch(patch);
     const stored = this.workspaces.get(workspaceId)?.metadata;
     let pending = this.unconfirmedWrites.get(workspaceId);
     const changed: Record<string, unknown> = {};

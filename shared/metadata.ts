@@ -385,6 +385,33 @@ export function withUpdatedGitHubWatchBaselines(
   };
 }
 
+/**
+ * Storage form of a snooze. A multi-target snooze keeps every baseline in
+ * `targets`, so the top-level `baseline` (a copy of `targets[0]`'s) is
+ * dropped to keep it out of every workspace broadcast. `parseWorkspaceSnoozeValue`
+ * restores it. `target` stays for readers that predate `targets`.
+ */
+export function compactWorkspaceSnooze(snooze: WorkspaceSnooze): WorkspaceSnooze {
+  const github = snooze.github;
+  if (!github?.targets || github.targets.length < 2 || github.baseline === null) return snooze;
+  const primary = github.targets[0]!;
+  if (gitHubTargetIdentity(primary.target) !== gitHubTargetIdentity(github.target)) return snooze;
+  return { ...snooze, github: { ...github, baseline: null } };
+}
+
+/** Applies storage compaction to a metadata patch before it is written. */
+export function compactMetadataPatch<T extends Record<string, unknown>>(patch: T): T {
+  const raw = asRecord(patch[SNOOZE_META_KEY]);
+  const rawGithub = raw ? asRecord(raw.github) : null;
+  if (!raw || !rawGithub || rawGithub.baseline === null || rawGithub.baseline === undefined) {
+    return patch;
+  }
+  const snooze = parseWorkspaceSnoozeValue(raw);
+  if (!snooze || compactWorkspaceSnooze(snooze) === snooze) return patch;
+  // Edit the raw value rather than the parsed one so unknown fields survive.
+  return { ...patch, [SNOOZE_META_KEY]: { ...raw, github: { ...rawGithub, baseline: null } } };
+}
+
 const stateParseCache = new WeakMap<object, WorkspaceSidebarState>();
 const snoozeParseCache = new WeakMap<object, WorkspaceSnooze | null>();
 const prParseCache = new WeakMap<object, WorkspacePrSummary | null>();
@@ -523,6 +550,15 @@ export function parseWorkspaceSnoozeValue(raw: unknown): WorkspaceSnooze | null 
         checkRequestedAt !== undefined &&
         lastError !== undefined
       ) {
+        // Multi-target snoozes store the primary baseline only in `targets[0]`
+        // (see `compactWorkspaceSnooze`); restore the top-level copy.
+        const primaryWatch = targets?.[0];
+        const effectiveBaseline =
+          baseline ??
+          (primaryWatch &&
+          gitHubTargetIdentity(primaryWatch.target) === gitHubTargetIdentity(target)
+            ? primaryWatch.baseline
+            : null);
         result = {
           mode: obj.mode as WorkspaceSnooze["mode"],
           snoozedAt: obj.snoozedAt,
@@ -530,7 +566,7 @@ export function parseWorkspaceSnoozeValue(raw: unknown): WorkspaceSnooze | null 
           github: {
             target,
             triggers,
-            baseline,
+            baseline: effectiveBaseline,
             ...(targets ? { targets } : {}),
             status: status as GitHubSnooze["status"],
             checkRequestedAt,

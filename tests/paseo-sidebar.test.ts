@@ -21,6 +21,7 @@ import {
   parseGitHubUrls,
 } from "../shared/github-url";
 import {
+  compactMetadataPatch,
   DEFAULT_GITHUB_TRIGGERS,
   DEFAULT_SIDEBAR_STATE,
   getGitHubSnoozeWatches,
@@ -6093,5 +6094,65 @@ describe("Auto-archive branch PR lookup cache", () => {
     expect((await resolve("sha1"))?.state).toBe("MERGED");
     expect((await resolve("sha1"))?.state).toBe("MERGED");
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("Multi-target snooze storage compaction", () => {
+  const a = parseGitHubUrl("https://github.com/acme/one/pull/1")!;
+  const b = parseGitHubUrl("https://github.com/acme/two/pull/2")!;
+  const baselineA = {
+    capturedAt: "2026-12-01T00:00:00.000Z",
+    prState: "OPEN",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    headSha: "sha-a",
+    lastCommentAt: "2026-12-01T00:00:00.000Z",
+    lastReviewAt: "2026-12-01T00:00:00.000Z",
+    checksState: null,
+  };
+  const baselineB = { ...baselineA, headSha: "sha-b" };
+  const multi = {
+    mode: "github",
+    snoozedAt: "2026-12-01T00:00:00.000Z",
+    snoozedUntil: null,
+    github: {
+      target: a,
+      triggers: DEFAULT_GITHUB_TRIGGERS,
+      baseline: baselineA,
+      targets: [
+        { target: a, baseline: baselineA },
+        { target: b, baseline: baselineB },
+      ],
+      status: "watching",
+      checkRequestedAt: null,
+      lastError: null,
+      futureField: "kept",
+    },
+  };
+
+  it("stores the primary baseline once and restores it on read", () => {
+    const patch = compactMetadataPatch({ [SNOOZE_META_KEY]: multi, other: 1 });
+    const stored = patch[SNOOZE_META_KEY] as typeof multi;
+    expect(stored.github.baseline).toBeNull();
+    expect(stored.github.futureField).toBe("kept");
+    expect(patch.other).toBe(1);
+    expect(JSON.stringify(stored).length).toBeLessThan(JSON.stringify(multi).length);
+
+    const read = readWorkspaceSnooze({ [SNOOZE_META_KEY]: stored });
+    expect(read?.github?.baseline).toEqual(baselineA);
+    expect(getGitHubSnoozeWatches(read!.github!).map((w) => w.baseline)).toEqual([
+      baselineA,
+      baselineB,
+    ]);
+  });
+
+  it("leaves single-target snoozes and pending baselines alone", () => {
+    const single = { ...multi, github: { ...multi.github, targets: undefined } };
+    const singlePatch = { [SNOOZE_META_KEY]: single };
+    expect(compactMetadataPatch(singlePatch)).toBe(singlePatch);
+
+    const pending = { ...multi, github: { ...multi.github, baseline: null, status: "pending_baseline" } };
+    const pendingPatch = { [SNOOZE_META_KEY]: pending };
+    expect(compactMetadataPatch(pendingPatch)).toBe(pendingPatch);
+    expect(compactMetadataPatch({ [SNOOZE_META_KEY]: null })).toEqual({ [SNOOZE_META_KEY]: null });
   });
 });

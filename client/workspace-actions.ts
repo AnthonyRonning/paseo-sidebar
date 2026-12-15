@@ -1,5 +1,6 @@
 import type { PluginPaseoApi, WorkspaceRef } from "@getpaseo/plugin/client";
 import {
+  compactMetadataPatch,
   dedupeGitHubTargets,
   PR_META_KEY,
   SNOOZE_META_KEY,
@@ -19,6 +20,7 @@ async function writeMeta(
   ref: WorkspaceRef,
   patch: MetadataPatch,
 ): Promise<void> {
+  patch = compactMetadataPatch(patch);
   // Show the change immediately; the store only catches up once the daemon broadcasts it.
   await optimisticMetadata.write(ref.key, patch, () =>
     paseo.workspaces
