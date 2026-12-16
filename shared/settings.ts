@@ -92,6 +92,7 @@ export const sidebarHostSettings = defineSettings({
     archiveSettledOnPrMerged: z.boolean().default(false),
     archiveSettledAfterDays: z.number().int().min(0).max(365).default(0),
     archiveSettledUnchanged: z.boolean().default(false),
+    babysitByDefault: z.boolean().default(false),
   }),
 });
 export type SidebarHostValues = z.infer<typeof sidebarHostSettings.schema>;
@@ -118,6 +119,7 @@ export const DEFAULT_HOST_SETTINGS: SidebarHostValues = {
   archiveSettledOnPrMerged: false,
   archiveSettledAfterDays: 0,
   archiveSettledUnchanged: false,
+  babysitByDefault: false,
 };
 
 export const DEFAULT_LAYOUT_SETTINGS: SidebarLayoutValues = {

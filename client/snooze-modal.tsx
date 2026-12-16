@@ -43,6 +43,8 @@ export function SnoozeModal({
   detectedTarget,
   detectedTargets,
   defaultTriggers,
+  babysitEnabled = false,
+  babysitByDefault = false,
   theme,
   onSnoozeTime,
   onSnoozeGitHub,
@@ -56,6 +58,8 @@ export function SnoozeModal({
   readonly detectedTarget: GitHubTarget | null;
   readonly detectedTargets?: ReadonlyArray<GitHubTarget>;
   readonly defaultTriggers: GitHubTriggers;
+  readonly babysitEnabled?: boolean;
+  readonly babysitByDefault?: boolean;
   readonly theme: PluginTheme;
   readonly onSnoozeTime: (snoozedUntil: string) => Promise<void>;
   readonly onSnoozeGitHub: (input: {
@@ -64,6 +68,7 @@ export function SnoozeModal({
     readonly triggers: GitHubTriggers;
     readonly fallbackUntil: string | null;
     readonly saveTargetOverride: boolean;
+    readonly babysitOverride?: boolean | null;
   }) => Promise<void>;
 }) {
   const initialTargets = useMemo(() => {
@@ -78,6 +83,7 @@ export function SnoozeModal({
   const [watchedTargets, setWatchedTargets] = useState<GitHubTarget[]>([]);
   const [urlInput, setUrlInput] = useState("");
   const [triggers, setTriggers] = useState<GitHubTriggers>(defaultTriggers);
+  const [babysitDraft, setBabysitDraft] = useState(babysitEnabled);
   const [fallbackId, setFallbackId] = useState<FallbackTimerPresetId>("none");
   const [customTimeMode, setCustomTimeMode] = useState<"duration" | "date">("duration");
   const [durationAmount, setDurationAmount] = useState("2");
@@ -106,6 +112,7 @@ export function SnoozeModal({
     setWatchedTargets(initialTargets);
     setUrlInput("");
     setTriggers(defaultTriggers);
+    setBabysitDraft(babysitEnabled);
     setFallbackId("none");
     setCustomTimeMode("duration");
     setDurationAmount("2");
@@ -113,7 +120,7 @@ export function SnoozeModal({
     setDateStr(localSnoozeDate(tomorrow));
     setTimeStr(localSnoozeTime(new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 0)));
     setError(null);
-  }, [open, initialMode, initialTargetsSignature, defaultTriggers]);
+  }, [open, initialMode, initialTargetsSignature, defaultTriggers, babysitEnabled]);
 
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
   const useFloatingMenu =
@@ -207,6 +214,12 @@ export function SnoozeModal({
     const saveOverride = Boolean(
       finalTargets.length === 1 && (!detectedTarget || primary.url !== detectedTarget.url),
     );
+    const babysitOverride =
+      babysitDraft !== babysitEnabled
+        ? babysitDraft === babysitByDefault
+          ? null
+          : babysitDraft
+        : undefined;
     setError(null);
     // Close right away: the sidebar shows the snooze optimistically and
     // errors surface as a toast.
@@ -217,12 +230,16 @@ export function SnoozeModal({
       triggers,
       fallbackUntil: fallbackPreset?.snoozedUntil ?? null,
       saveTargetOverride: saveOverride,
+      ...(babysitOverride !== undefined ? { babysitOverride } : {}),
     });
   }, [
     urlInput,
     watchedTargets,
     detectedTarget,
     triggers,
+    babysitDraft,
+    babysitEnabled,
+    babysitByDefault,
     fallbackPresets,
     fallbackId,
     onSnoozeGitHub,
@@ -723,6 +740,24 @@ export function SnoozeModal({
                     checked={triggers.prState}
                     theme={theme}
                     onToggle={() => setTriggers((t) => ({ ...t, prState: !t.prState }))}
+                  />
+                </View>
+
+                <View style={{ gap: 6 }}>
+                  <Text
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: typography.captionSize,
+                      fontWeight: "600",
+                    }}
+                  >
+                    PR BABYSIT
+                  </Text>
+                  <TriggerToggleRow
+                    label="Feed reviews & merge conflicts into thread while snoozed"
+                    checked={babysitDraft}
+                    theme={theme}
+                    onToggle={() => setBabysitDraft((v) => !v)}
                   />
                 </View>
 

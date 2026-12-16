@@ -1,8 +1,11 @@
 import type { PluginPaseoApi, WorkspaceRef } from "@getpaseo/plugin/client";
 import {
+  BABYSIT_META_KEY,
   compactMetadataPatch,
   dedupeGitHubTargets,
+  nextBabysitOverride,
   PR_META_KEY,
+  resolveEffectiveBabysit,
   SNOOZE_META_KEY,
   STATE_META_KEY,
   type GitHubTarget,
@@ -80,6 +83,7 @@ export async function snoozeWorkspaceGitHub(
     readonly triggers: GitHubTriggers;
     readonly fallbackUntil: string | null;
     readonly saveTargetOverride?: boolean;
+    readonly babysitOverride?: boolean | null;
   },
 ): Promise<void> {
   const nowIso = new Date().toISOString();
@@ -114,6 +118,7 @@ export async function snoozeWorkspaceGitHub(
     hiddenAt: null,
     githubTarget: options.saveTargetOverride ? primaryTarget : previousState.githubTarget,
     githubTargets: isMultiTarget ? normalizedTargets : null,
+    ...(options.babysitOverride !== undefined ? { babysit: options.babysitOverride } : {}),
   };
   await writeMeta(paseo, ref, {
     [SNOOZE_META_KEY]: nextSnooze,
@@ -241,6 +246,7 @@ export async function settleWorkspace(
   };
   await writeMeta(paseo, ref, {
     [SNOOZE_META_KEY]: null,
+    [BABYSIT_META_KEY]: null,
     [STATE_META_KEY]: nextState,
   });
 }
@@ -291,6 +297,7 @@ export async function hideWorkspace(
   };
   await writeMeta(paseo, ref, {
     [SNOOZE_META_KEY]: null,
+    [BABYSIT_META_KEY]: null,
     [STATE_META_KEY]: nextState,
   });
 }
@@ -360,6 +367,24 @@ export async function toggleAutoSettleWorkspace(
       autoSettleDisabled: !state.autoSettleDisabled,
     } satisfies WorkspaceSidebarState,
   });
+}
+
+export async function toggleBabysitWorkspace(
+  paseo: PluginPaseoApi,
+  ref: WorkspaceRef,
+  state: WorkspaceSidebarState,
+  babysitByDefault: boolean,
+): Promise<boolean> {
+  const nextOverride = nextBabysitOverride(state.babysit, babysitByDefault);
+  const nextEnabled = resolveEffectiveBabysit({ babysit: nextOverride }, babysitByDefault);
+  await writeMeta(paseo, ref, {
+    [STATE_META_KEY]: {
+      ...state,
+      babysit: nextOverride,
+    } satisfies WorkspaceSidebarState,
+    ...(!nextEnabled ? { [BABYSIT_META_KEY]: null } : {}),
+  });
+  return nextEnabled;
 }
 
 export async function setManualGitHubTarget(

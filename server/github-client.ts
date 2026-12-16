@@ -26,6 +26,8 @@ export {
   type GraphQLCallResult,
 } from "./github-graphql";
 
+export type MergeableState = "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+
 export interface TargetProbeSnapshot {
   readonly target: GitHubTarget;
   readonly state: string;
@@ -39,6 +41,9 @@ export interface TargetProbeSnapshot {
   readonly reviewThreadsCount: number;
   readonly checksState: ChecksState | null;
   readonly reviewDecision?: "approved" | "changes_requested" | "pending" | null;
+  readonly mergeable?: MergeableState | null;
+  readonly mergeStateStatus?: string | null;
+  readonly baseRefName?: string | null;
 }
 
 export interface GitHubActivityActor {
@@ -52,6 +57,13 @@ export interface GitHubCommentEvent {
   readonly createdAt: string;
   readonly url: string | null;
   readonly actor: GitHubActivityActor;
+  readonly body?: string | null;
+  readonly path?: string | null;
+  readonly line?: number | null;
+  readonly diffHunk?: string | null;
+  readonly isReviewThreadComment?: boolean;
+  readonly isResolved?: boolean;
+  readonly reviewSubmittedAt?: string | null;
 }
 
 export interface GitHubReviewEvent {
@@ -60,6 +72,7 @@ export interface GitHubReviewEvent {
   readonly submittedAt: string;
   readonly url: string | null;
   readonly actor: GitHubActivityActor;
+  readonly body?: string | null;
 }
 
 export interface GitHubCommitEvent {
@@ -79,6 +92,8 @@ export interface TargetDetailSnapshot {
   readonly headSha: string | null;
   readonly headRefName?: string | null;
   readonly baseRefName?: string | null;
+  readonly mergeable?: MergeableState | null;
+  readonly mergeStateStatus?: string | null;
   readonly checksState: ChecksState | null;
   readonly reviewDecision: "approved" | "changes_requested" | "pending" | null;
   readonly comments: ReadonlyArray<GitHubCommentEvent>;
@@ -94,6 +109,7 @@ export interface ProbeTargetItem {
   readonly includeReviews?: boolean;
   readonly includeHeadSha?: boolean;
   readonly includeReviewDecision?: boolean;
+  readonly includeMergeable?: boolean;
 }
 
 export interface TargetDetailFetchOptions {
@@ -102,6 +118,8 @@ export interface TargetDetailFetchOptions {
   readonly includeReviews?: boolean;
   readonly includeReviewThreads?: boolean;
   readonly includeCommits?: boolean;
+  readonly includeBodies?: boolean;
+  readonly includeMergeable?: boolean;
 }
 
 export interface DetailTargetBatchItem {
@@ -120,6 +138,15 @@ export interface PrMergeInfo {
 export interface PrMergeInfoBatchItem {
   readonly key: string;
   readonly target: Pick<GitHubTarget, "host" | "owner" | "repo" | "number">;
+}
+
+function normalizeMergeableState(value: unknown): MergeableState | null {
+  if (typeof value !== "string") return null;
+  const upper = value.toUpperCase();
+  if (upper === "MERGEABLE" || upper === "CONFLICTING" || upper === "UNKNOWN") {
+    return upper;
+  }
+  return null;
 }
 
 function parseActor(raw: unknown): GitHubActivityActor {
@@ -183,6 +210,11 @@ function parseProbeNode(
     reviewDecision: normalizeReviewDecision(
       typeof node.reviewDecision === "string" ? node.reviewDecision : null,
     ),
+    ...(node.mergeable !== undefined ? { mergeable: normalizeMergeableState(node.mergeable) } : {}),
+    ...(typeof node.mergeStateStatus === "string"
+      ? { mergeStateStatus: node.mergeStateStatus.toUpperCase() }
+      : {}),
+    ...(typeof node.baseRefName === "string" ? { baseRefName: node.baseRefName } : {}),
   };
 }
 
@@ -222,6 +254,9 @@ export async function probeTargetsBatch(
       const fields = ["state", "isDraft", "updatedAt", "mergedAt", "closedAt"];
       if (item.includeReviewDecision !== false) fields.push("reviewDecision");
       if (item.includeHeadSha !== false) fields.push("headRefOid");
+      if (item.includeMergeable) {
+        fields.push("mergeable", "mergeStateStatus", "baseRefName");
+      }
       if (item.includeComments !== false) {
         fields.push("comments { totalCount }");
         fields.push("reviewThreads { totalCount }");
@@ -276,6 +311,9 @@ function buildTargetDetailSelection(
     "headRefOid",
     "reviewDecision",
   ];
+  if (options.includeMergeable) {
+    sections.push("mergeable", "mergeStateStatus", "baseRefName", "headRefName");
+  }
   if (includeCommits) {
     sections.push(`commits(last: 5) {
         nodes {
@@ -308,23 +346,43 @@ function buildTargetDetailSelection(
       }`);
   }
   if (includeComments) {
+    const commentFields = options.includeBodies
+      ? "id body createdAt url author { __typename login }"
+      : "id createdAt url author { __typename login }";
     sections.push(`comments(last: 10) {
-        nodes { id createdAt url author { __typename login } }
+        nodes { ${commentFields} }
       }`);
   }
   if (includeReviews) {
+    const reviewFields = options.includeBodies
+      ? "id state body submittedAt url author { __typename login }"
+      : "id state submittedAt url author { __typename login }";
     sections.push(`reviews(last: 10) {
-        nodes { id state submittedAt url author { __typename login } }
+        nodes { ${reviewFields} }
       }`);
   }
   if (includeReviewThreads) {
-    sections.push(`reviewThreads(last: 15) {
+    if (options.includeBodies) {
+      sections.push(`reviewThreads(last: 15) {
+        nodes {
+          isResolved
+          path
+          line
+          originalLine
+          comments(last: 10) {
+            nodes { id body createdAt url diffHunk author { __typename login } pullRequestReview { submittedAt } }
+          }
+        }
+      }`);
+    } else {
+      sections.push(`reviewThreads(last: 15) {
         nodes {
           comments(last: 5) {
             nodes { id createdAt url author { __typename login } }
           }
         }
       }`);
+    }
   }
   return `    ${prefix}pullRequest(number: ${number}) {\n      ${sections.join("\n      ")}\n    }`;
 }
@@ -368,24 +426,55 @@ function parseTargetDetailNode(
         createdAt: c.createdAt,
         url: safeOptionalUrl(c.url),
         actor: parseActor(c.author),
+        ...(typeof c.body === "string" ? { body: c.body } : {}),
+        isReviewThreadComment: false,
       });
     }
   }
   const rawThreads =
     (
       node.reviewThreads as
-        | { nodes?: Array<{ comments?: { nodes?: Array<Record<string, unknown>> } }> }
+        | {
+            nodes?: Array<{
+              isResolved?: unknown;
+              path?: unknown;
+              line?: unknown;
+              originalLine?: unknown;
+              comments?: { nodes?: Array<Record<string, unknown>> };
+            }>;
+          }
         | undefined
     )?.nodes ?? [];
   for (const thread of rawThreads) {
     const threadComments = thread.comments?.nodes ?? [];
+    const threadPath = typeof thread.path === "string" ? thread.path : null;
+    const threadLine =
+      typeof thread.line === "number"
+        ? thread.line
+        : typeof thread.originalLine === "number"
+          ? thread.originalLine
+          : null;
+    const threadResolved = typeof thread.isResolved === "boolean" ? thread.isResolved : undefined;
     for (const c of threadComments) {
       if (typeof c.id === "string" && typeof c.createdAt === "string") {
+        const reviewObj =
+          c.pullRequestReview && typeof c.pullRequestReview === "object"
+            ? (c.pullRequestReview as { submittedAt?: unknown })
+            : null;
+        const reviewSubmittedAt =
+          typeof reviewObj?.submittedAt === "string" ? reviewObj.submittedAt : null;
         comments.push({
           id: c.id,
           createdAt: c.createdAt,
           url: safeOptionalUrl(c.url),
           actor: parseActor(c.author),
+          ...(typeof c.body === "string" ? { body: c.body } : {}),
+          ...(threadPath !== null ? { path: threadPath } : {}),
+          ...(threadLine !== null ? { line: threadLine } : {}),
+          ...(typeof c.diffHunk === "string" ? { diffHunk: c.diffHunk } : {}),
+          isReviewThreadComment: true,
+          ...(threadResolved !== undefined ? { isResolved: threadResolved } : {}),
+          ...(reviewSubmittedAt !== null ? { reviewSubmittedAt } : {}),
         });
       }
     }
@@ -401,6 +490,7 @@ function parseTargetDetailNode(
       submittedAt: String(r.submittedAt),
       url: safeOptionalUrl(r.url),
       actor: parseActor(r.author),
+      ...(typeof r.body === "string" ? { body: r.body } : {}),
     }));
 
   const rawCommits =
@@ -453,6 +543,10 @@ function parseTargetDetailNode(
     headSha: typeof node.headRefOid === "string" ? node.headRefOid : null,
     headRefName: typeof node.headRefName === "string" ? node.headRefName : null,
     baseRefName: typeof node.baseRefName === "string" ? node.baseRefName : null,
+    ...(node.mergeable !== undefined ? { mergeable: normalizeMergeableState(node.mergeable) } : {}),
+    ...(typeof node.mergeStateStatus === "string"
+      ? { mergeStateStatus: node.mergeStateStatus.toUpperCase() }
+      : {}),
     checksState,
     reviewDecision: normalizeReviewDecision(
       typeof node.reviewDecision === "string" ? node.reviewDecision : null,

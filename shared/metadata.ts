@@ -5,6 +5,7 @@ import { isSafeHttpsUrl } from "./safe-content";
 export const STATE_META_KEY = "paseo-sidebar.state";
 export const SNOOZE_META_KEY = "paseo-sidebar.snooze";
 export const PR_META_KEY = "paseo-sidebar.pr";
+export const BABYSIT_META_KEY = "paseo-sidebar.babysit";
 /** Legacy icon cache key from pre-0.21 versions; cleared automatically on startup. */
 export const ICON_META_KEY = "paseo-sidebar.icon";
 
@@ -77,6 +78,8 @@ export interface WorkspaceSidebarState {
   hidden: boolean;
   hiddenAt: string | null;
   autoSettleDisabled: boolean;
+  /** Per-workspace PR babysit override: null inherits host default, true forces on, false forces off. */
+  babysit?: boolean | null;
   pinOrderKey: string | null;
   activeOrderKey: string | null;
   woke: WokeInfo | null;
@@ -97,6 +100,7 @@ export const DEFAULT_SIDEBAR_STATE: WorkspaceSidebarState = {
   hidden: false,
   hiddenAt: null,
   autoSettleDisabled: false,
+  babysit: null,
   pinOrderKey: null,
   activeOrderKey: null,
   woke: null,
@@ -127,6 +131,8 @@ export interface WorkspaceSnooze {
   snoozedAt: string;
   snoozedUntil: string | null;
   github: GitHubSnooze | null;
+  /** Timestamp of the most recent babysit-delivered prompt while snoozed (prevents auto-unsnooze). */
+  lastBabysitPromptAt?: string | null;
 }
 
 export interface WorkspacePrSummary {
@@ -141,6 +147,14 @@ export interface WorkspacePrSummary {
   repoName: string | null;
   isManualOverride: boolean;
   stateChangedAt?: string | null;
+}
+
+export interface WorkspaceBabysitState {
+  targetKey: string;
+  lastReviewAt: string;
+  lastCommentAt: string;
+  deliveredIds: string[];
+  lastRebaseNotifiedHeadSha: string | null;
 }
 
 const VALID_WOKE_REASONS = new Set<WokeReason>([
@@ -415,6 +429,27 @@ export function compactMetadataPatch<T extends Record<string, unknown>>(patch: T
 const stateParseCache = new WeakMap<object, WorkspaceSidebarState>();
 const snoozeParseCache = new WeakMap<object, WorkspaceSnooze | null>();
 const prParseCache = new WeakMap<object, WorkspacePrSummary | null>();
+const babysitParseCache = new WeakMap<object, WorkspaceBabysitState | null>();
+
+export function resolveEffectiveBabysit(
+  state: Pick<WorkspaceSidebarState, "babysit">,
+  babysitByDefault: boolean,
+): boolean {
+  if (state.babysit !== null && state.babysit !== undefined) {
+    return state.babysit;
+  }
+  return babysitByDefault;
+}
+
+export function nextBabysitOverride(
+  currentOverride: boolean | null | undefined,
+  babysitByDefault: boolean,
+): boolean | null {
+  const currentlyEnabled =
+    currentOverride !== null && currentOverride !== undefined ? currentOverride : babysitByDefault;
+  const nextEnabled = !currentlyEnabled;
+  return nextEnabled === babysitByDefault ? null : nextEnabled;
+}
 
 export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
   const obj = asRecord(raw);
@@ -426,6 +461,7 @@ export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
   const action = obj.action === undefined ? false : obj.action;
   const hidden = obj.hidden === undefined ? false : obj.hidden;
   const autoSettleDisabled = obj.autoSettleDisabled === undefined ? false : obj.autoSettleDisabled;
+  const babysit = obj.babysit === undefined ? null : obj.babysit;
   const settledAt = nullableString(obj.settledAt);
   const unsettledAt = nullableString(obj.unsettledAt);
   const actionAt = nullableString(obj.actionAt);
@@ -443,6 +479,7 @@ export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
     typeof action === "boolean" &&
     typeof hidden === "boolean" &&
     typeof autoSettleDisabled === "boolean" &&
+    (babysit === null || typeof babysit === "boolean") &&
     settledAt !== undefined &&
     unsettledAt !== undefined &&
     actionAt !== undefined &&
@@ -480,6 +517,7 @@ export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
         hidden,
         hiddenAt,
         autoSettleDisabled,
+        babysit,
         pinOrderKey,
         activeOrderKey,
         woke,
@@ -507,10 +545,12 @@ export function parseWorkspaceSnoozeValue(raw: unknown): WorkspaceSnooze | null 
 
   let result: WorkspaceSnooze | null = null;
   const snoozedUntil = nullableString(obj.snoozedUntil);
+  const lastBabysitPromptAt = nullableString(obj.lastBabysitPromptAt);
   if (
     VALID_SNOOZE_MODES.has(obj.mode as WorkspaceSnooze["mode"]) &&
     typeof obj.snoozedAt === "string" &&
-    snoozedUntil !== undefined
+    snoozedUntil !== undefined &&
+    lastBabysitPromptAt !== undefined
   ) {
     if (obj.github === undefined || obj.github === null) {
       result = {
@@ -518,6 +558,7 @@ export function parseWorkspaceSnoozeValue(raw: unknown): WorkspaceSnooze | null 
         snoozedAt: obj.snoozedAt,
         snoozedUntil,
         github: null,
+        ...(lastBabysitPromptAt ? { lastBabysitPromptAt } : {}),
       };
     } else {
       const ghObj = asRecord(obj.github);
@@ -563,6 +604,7 @@ export function parseWorkspaceSnoozeValue(raw: unknown): WorkspaceSnooze | null 
           mode: obj.mode as WorkspaceSnooze["mode"],
           snoozedAt: obj.snoozedAt,
           snoozedUntil,
+          ...(lastBabysitPromptAt ? { lastBabysitPromptAt } : {}),
           github: {
             target,
             triggers,
@@ -640,6 +682,42 @@ export function readWorkspacePr(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): WorkspacePrSummary | null {
   return parseWorkspacePrValue(metadata?.[PR_META_KEY]);
+}
+
+export function parseWorkspaceBabysitValue(raw: unknown): WorkspaceBabysitState | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  if (babysitParseCache.has(obj)) return babysitParseCache.get(obj) ?? null;
+
+  let result: WorkspaceBabysitState | null = null;
+  const lastRebaseNotifiedHeadSha = nullableString(obj.lastRebaseNotifiedHeadSha);
+  const rawIds = obj.deliveredIds === undefined ? [] : obj.deliveredIds;
+  const idsValid =
+    Array.isArray(rawIds) && rawIds.every((id) => typeof id === "string" && id.length > 0);
+  if (
+    typeof obj.targetKey === "string" &&
+    obj.targetKey.length > 0 &&
+    typeof obj.lastReviewAt === "string" &&
+    typeof obj.lastCommentAt === "string" &&
+    idsValid &&
+    lastRebaseNotifiedHeadSha !== undefined
+  ) {
+    result = {
+      targetKey: obj.targetKey,
+      lastReviewAt: obj.lastReviewAt,
+      lastCommentAt: obj.lastCommentAt,
+      deliveredIds: rawIds as string[],
+      lastRebaseNotifiedHeadSha,
+    };
+  }
+  babysitParseCache.set(obj, result);
+  return result;
+}
+
+export function readWorkspaceBabysit(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): WorkspaceBabysitState | null {
+  return parseWorkspaceBabysitValue(metadata?.[BABYSIT_META_KEY]);
 }
 
 export function prSummariesEqual(

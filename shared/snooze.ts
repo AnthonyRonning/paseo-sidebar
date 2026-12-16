@@ -153,6 +153,8 @@ export function isTimerElapsed(snooze: WorkspaceSnooze, nowMs: number): boolean 
   return wakeMs <= nowMs;
 }
 
+export const BABYSIT_PROMPT_GRACE_MS = 5_000;
+
 export function isSnoozedWorkspaceResumed(
   snooze: WorkspaceSnooze | null,
   lastPromptAt: string | null | undefined,
@@ -160,7 +162,15 @@ export function isSnoozedWorkspaceResumed(
   if (!snooze || !lastPromptAt) return false;
   const snoozedAtMs = Date.parse(snooze.snoozedAt);
   const lastPromptMs = Date.parse(lastPromptAt);
-  return Number.isFinite(snoozedAtMs) && Number.isFinite(lastPromptMs) && lastPromptMs > snoozedAtMs;
+  if (!Number.isFinite(snoozedAtMs) || !Number.isFinite(lastPromptMs)) return false;
+  if (lastPromptMs <= snoozedAtMs) return false;
+  if (snooze.lastBabysitPromptAt) {
+    const babysitMs = Date.parse(snooze.lastBabysitPromptAt);
+    if (Number.isFinite(babysitMs) && lastPromptMs <= babysitMs + BABYSIT_PROMPT_GRACE_MS) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function isEffectivelySnoozed(

@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { checkGitHubAuthRpc, ensureMonitorRpc } from "./shared/rpc";
+import { checkGitHubAuthRpc, ensureMonitorRpc, getBabysitSettingsRpc } from "./shared/rpc";
 import { DEFAULT_HOST_SETTINGS, sidebarHostSettings } from "./shared/settings";
 import { GitHubAuthStore } from "./server/github-auth";
 import { logError } from "./server/runtime-globals";
@@ -62,6 +62,12 @@ export default function contribute(server: PluginServerContext) {
     await settingsReady;
     ensureMonitor(paseo);
     return authStore.checkAuth(host, currentSettings);
+  });
+
+  server.handle(getBabysitSettingsRpc, async (_input, { paseo }) => {
+    await settingsReady;
+    ensureMonitor(paseo);
+    return { babysitByDefault: currentSettings.babysitByDefault };
   });
 
   // Bootstrap the workspace monitor from lifecycle notifications too, so even

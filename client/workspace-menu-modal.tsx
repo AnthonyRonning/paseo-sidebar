@@ -2,11 +2,12 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Modal as RNModal, Text, View } from "react-native";
-import type {
-  GitHubTarget,
-  WorkspacePrSummary,
-  WorkspaceSidebarState,
-  WorkspaceSnooze,
+import {
+  resolveEffectiveBabysit,
+  type GitHubTarget,
+  type WorkspacePrSummary,
+  type WorkspaceSidebarState,
+  type WorkspaceSnooze,
 } from "../shared/metadata";
 import type { SidebarSection } from "../shared/sections";
 import { resolveSnoozePresets } from "../shared/snooze";
@@ -33,6 +34,7 @@ export function WorkspaceMenuModal({
   directory,
   section,
   triageShelves = false,
+  babysitByDefault = false,
   isPinned,
   canMoveUp,
   canMoveDown,
@@ -58,6 +60,7 @@ export function WorkspaceMenuModal({
   onUnsettle,
   onHide,
   onUnhide,
+  onToggleBabysit,
   onToggleAutoSettle,
   onOpenLinkModal,
   onRename,
@@ -75,6 +78,7 @@ export function WorkspaceMenuModal({
   readonly directory: string;
   readonly section: SidebarSection;
   readonly triageShelves?: boolean;
+  readonly babysitByDefault?: boolean;
   readonly isPinned: boolean;
   readonly canMoveUp: boolean;
   readonly canMoveDown: boolean;
@@ -100,6 +104,7 @@ export function WorkspaceMenuModal({
   readonly onUnsettle: () => void;
   readonly onHide: () => void;
   readonly onUnhide: () => void;
+  readonly onToggleBabysit: () => void;
   readonly onToggleAutoSettle: () => void;
   readonly onOpenLinkModal: () => void;
   readonly onRename: (nextTitle: string | null) => Promise<void>;
@@ -218,6 +223,12 @@ export function WorkspaceMenuModal({
     ? Date.parse(state.regenerateTitleRequestedAt)
     : Number.NaN;
   const isRegeneratingTitle = Number.isFinite(regenMs) && Date.now() - regenMs < 90_000;
+  const babysitEnabled = resolveEffectiveBabysit(state, babysitByDefault);
+  const babysitLabel = babysitEnabled
+    ? state.babysit === null && babysitByDefault
+      ? "Babysit PR: On (default)"
+      : "Babysit PR: On"
+    : "Babysit PR: Off";
 
   const menuItems = (
     <View style={{ gap: 1 }}>
@@ -415,6 +426,14 @@ export function WorkspaceMenuModal({
           })}
         />
       ) : null}
+
+      <MenuItem
+        icon="Baby"
+        label={babysitLabel}
+        theme={theme}
+        onHoverIn={closeSubmenu}
+        onPress={runAndClose(onToggleBabysit)}
+      />
 
       <MenuItem
         icon="SlidersHorizontal"

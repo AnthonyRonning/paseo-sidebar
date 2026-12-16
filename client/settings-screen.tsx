@@ -511,6 +511,18 @@ function ReadySettingsForm({
         </SettingsCard>
       </SettingsSection>
 
+      <SettingsSection title="PR babysit">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Babysit snoozed PRs by default"
+            hint="When a PR workspace is snoozed until GitHub activity, feed new reviews and comments into its thread and notify it on merge conflicts without unsnoozing. Off by default; can be toggled per workspace."
+            value={values.babysitByDefault}
+            disabled={settings.saving}
+            onValueChange={(babysitByDefault) => savePatch({ babysitByDefault })}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title="Bot filtering">
         <SettingsCard>
           <SettingsSwitch

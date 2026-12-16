@@ -21,21 +21,26 @@ import {
   parseGitHubUrls,
 } from "../shared/github-url";
 import {
+  BABYSIT_META_KEY,
   compactMetadataPatch,
   DEFAULT_GITHUB_TRIGGERS,
   DEFAULT_SIDEBAR_STATE,
   getGitHubSnoozeWatches,
   ICON_META_KEY,
+  nextBabysitOverride,
   parseSidebarStateValue,
   parseWorkspacePrValue,
   PR_META_KEY,
   prSummariesEqual,
   readSidebarState,
+  readWorkspaceBabysit,
   readWorkspaceSnooze,
+  resolveEffectiveBabysit,
   resolveEffectiveGitHubTargets,
   SNOOZE_META_KEY,
   STATE_META_KEY,
   type GitHubSnooze,
+  type WorkspaceBabysitState,
   type WorkspacePrSummary,
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
@@ -56,11 +61,19 @@ import { createOptimisticMetadataStore } from "../shared/optimistic-metadata";
 import { GitHubPoller } from "../server/github-poller";
 import { AutoArchiveRunner } from "../server/auto-archive-runner";
 import type { MonitorRuntimeContext } from "../server/monitor-types";
-import { DEFAULT_HOST_SETTINGS, sidebarLayoutSettings } from "../shared/settings";
+import { DEFAULT_HOST_SETTINGS, sidebarHostSettings, sidebarLayoutSettings } from "../shared/settings";
 import {
+  evaluateBabysitUpdate,
+  initBabysitStateFromProbe,
+  planBabysitDetailFetch,
+  resolveBabysitPrTarget,
+} from "../server/pr-babysitter";
+import {
+  BABYSIT_PROMPT_GRACE_MS,
   formatSnoozeBadge,
   formatSnoozeCountdown,
   formatTimeAmPm,
+  isSnoozedWorkspaceResumed,
   nextSnoozeWakeMs,
   relativeAgeTickIntervalMs,
   resolveCustomSnooze,
@@ -6154,5 +6167,837 @@ describe("Multi-target snooze storage compaction", () => {
     const pendingPatch = { [SNOOZE_META_KEY]: pending };
     expect(compactMetadataPatch(pendingPatch)).toBe(pendingPatch);
     expect(compactMetadataPatch({ [SNOOZE_META_KEY]: null })).toEqual({ [SNOOZE_META_KEY]: null });
+  });
+});
+
+describe("PR babysit", () => {
+  it("defaults off globally and resolves global + per-workspace overrides cleanly", () => {
+    const parsedHost = sidebarHostSettings.schema.parse({});
+    expect(parsedHost.babysitByDefault).toBe(false);
+    expect(DEFAULT_HOST_SETTINGS.babysitByDefault).toBe(false);
+
+    // Legacy state without babysit field parses cleanly as null (inherit)
+    const legacyState = parseSidebarStateValue({ settled: false });
+    expect(legacyState.babysit).toBeNull();
+
+    // Effective resolution
+    expect(resolveEffectiveBabysit({ babysit: null }, false)).toBe(false);
+    expect(resolveEffectiveBabysit({ babysit: true }, false)).toBe(true);
+    expect(resolveEffectiveBabysit({ babysit: false }, false)).toBe(false);
+    expect(resolveEffectiveBabysit({ babysit: null }, true)).toBe(true);
+    expect(resolveEffectiveBabysit({ babysit: false }, true)).toBe(false);
+    expect(resolveEffectiveBabysit({ babysit: true }, true)).toBe(true);
+
+    // Toggle transitions minimize stored overrides when returning to global default
+    expect(nextBabysitOverride(null, false)).toBe(true);
+    expect(nextBabysitOverride(true, false)).toBeNull();
+    expect(nextBabysitOverride(false, false)).toBe(true);
+    expect(nextBabysitOverride(null, true)).toBe(false);
+    expect(nextBabysitOverride(false, true)).toBeNull();
+    expect(nextBabysitOverride(true, true)).toBe(false);
+
+    // Cursor metadata round-trip
+    const cursor: WorkspaceBabysitState = {
+      targetKey: "pr:github.com:org/repo#42",
+      lastReviewAt: "2026-12-10T12:00:00.000Z",
+      lastCommentAt: "2026-12-10T12:00:00.000Z",
+      deliveredIds: ["rev-1", "cmt-1"],
+      lastRebaseNotifiedHeadSha: "sha-1",
+    };
+    expect(readWorkspaceBabysit({ [BABYSIT_META_KEY]: cursor })).toEqual(cursor);
+    expect(readWorkspaceBabysit({ [BABYSIT_META_KEY]: { bad: true } })).toBeNull();
+  });
+
+  it("evaluates PR review feedback, skips bare approvals/bots/resolved threads, and dedupes merge conflicts per headSha", () => {
+    const pr = parseGitHubUrl("https://github.com/org/repo/pull/42")!;
+    const initial = initBabysitStateFromProbe(
+      pr,
+      { updatedAt: "2026-12-10T11:55:00.000Z" },
+      "2026-12-10T12:00:00.000Z",
+    );
+    expect(initial.lastReviewAt).toBe("2026-12-10T12:00:00.000Z");
+    expect(initial.lastRebaseNotifiedHeadSha).toBeNull();
+
+    const baseProbe = {
+      target: pr,
+      state: "OPEN",
+      isDraft: false,
+      updatedAt: "2026-12-10T12:05:00.000Z",
+      headSha: "sha-1",
+      commentsCount: 2,
+      reviewsCount: 3,
+      reviewThreadsCount: 2,
+      checksState: null,
+      mergeable: "MERGEABLE" as const,
+      mergeStateStatus: "CLEAN",
+      baseRefName: "main",
+    };
+
+    // 1. Bare approval + self comment + ignored bot + resolved thread -> ignored!
+    const ignoredResult = evaluateBabysitUpdate({
+      target: pr,
+      babysitState: initial,
+      probe: baseProbe,
+      detail: {
+        target: pr,
+        state: "OPEN",
+        isDraft: false,
+        updatedAt: "2026-12-10T12:05:00.000Z",
+        headSha: "sha-1",
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        checksState: null,
+        reviewDecision: "approved",
+        reviews: [
+          {
+            id: "r-bare-approve",
+            state: "APPROVED",
+            body: "   ",
+            submittedAt: "2026-12-10T12:02:00.000Z",
+            url: "https://github.com/org/repo/pull/42#pullrequestreview-1",
+            actor: { login: "bob", isBot: false, email: null },
+          },
+          {
+            id: "r-empty-commented",
+            state: "COMMENTED",
+            body: "",
+            submittedAt: "2026-12-10T12:03:00.000Z",
+            url: "https://github.com/org/repo/pull/42#pullrequestreview-2",
+            actor: { login: "bob", isBot: false, email: null },
+          },
+        ],
+        comments: [
+          {
+            id: "c-self",
+            body: "My own reply",
+            createdAt: "2026-12-10T12:02:30.000Z",
+            url: "https://github.com/org/repo/pull/42#issuecomment-1",
+            actor: { login: "alice", isBot: false, email: null },
+            isReviewThreadComment: false,
+          },
+          {
+            id: "c-bot",
+            body: "Automated build summary",
+            createdAt: "2026-12-10T12:03:00.000Z",
+            url: "https://github.com/org/repo/pull/42#issuecomment-2",
+            actor: { login: "github-actions[bot]", isBot: true, email: null },
+            isReviewThreadComment: false,
+          },
+          {
+            id: "c-resolved",
+            body: "Already resolved",
+            createdAt: "2026-12-10T12:03:30.000Z",
+            url: "https://github.com/org/repo/pull/42#discussion_r1",
+            actor: { login: "bob", isBot: false, email: null },
+            path: "src/app.ts",
+            line: 10,
+            isReviewThreadComment: true,
+            isResolved: true,
+          },
+        ],
+        commits: [],
+      },
+      selfLogin: "alice",
+      settings: DEFAULT_HOST_SETTINGS,
+    });
+    expect(ignoredResult.message).toBeNull();
+    expect(ignoredResult.hasReviewFeedback).toBe(false);
+    expect(ignoredResult.hasRebaseNeeded).toBe(false);
+    expect(ignoredResult.stateChanged).toBe(true);
+
+    // 2. Changes requested + inline review comment (drafted before cursor, submitted after!) + PR comment
+    const feedbackResult = evaluateBabysitUpdate({
+      target: pr,
+      babysitState: ignoredResult.nextState,
+      probe: { ...baseProbe, updatedAt: "2026-12-10T12:10:00.000Z" },
+      detail: {
+        target: pr,
+        state: "OPEN",
+        isDraft: false,
+        updatedAt: "2026-12-10T12:10:00.000Z",
+        headSha: "sha-1",
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        checksState: null,
+        reviewDecision: "changes_requested",
+        reviews: [
+          {
+            id: "r-changes",
+            state: "CHANGES_REQUESTED",
+            body: "Please handle empty inputs.",
+            submittedAt: "2026-12-10T12:10:00.000Z",
+            url: "https://github.com/org/repo/pull/42#pullrequestreview-3",
+            actor: { login: "bob", isBot: false, email: null },
+          },
+        ],
+        comments: [
+          {
+            id: "c-inline",
+            body: "Guard against null here.",
+            createdAt: "2026-12-10T11:58:00.000Z",
+            reviewSubmittedAt: "2026-12-10T12:10:00.000Z",
+            url: "https://github.com/org/repo/pull/42#discussion_r2",
+            actor: { login: "bob", isBot: false, email: null },
+            path: "src/parser.ts",
+            line: 84,
+            isReviewThreadComment: true,
+            isResolved: false,
+          },
+          {
+            id: "c-general",
+            body: "Also check the docs.",
+            createdAt: "2026-12-10T12:10:05.000Z",
+            url: "https://github.com/org/repo/pull/42#issuecomment-3",
+            actor: { login: "carol", isBot: false, email: null },
+            isReviewThreadComment: false,
+          },
+        ],
+        commits: [],
+      },
+      selfLogin: "alice",
+      settings: DEFAULT_HOST_SETTINGS,
+    });
+    expect(feedbackResult.hasReviewFeedback).toBe(true);
+    expect(feedbackResult.hasRebaseNeeded).toBe(false);
+    expect(feedbackResult.message).toContain("PR #42 received new review feedback");
+    expect(feedbackResult.message).toContain("**@bob** requested changes:");
+    expect(feedbackResult.message).toContain("> Please handle empty inputs.");
+    expect(feedbackResult.message).toContain("**@bob** commented on `src/parser.ts:84`:");
+    expect(feedbackResult.message).toContain("> Guard against null here.");
+    expect(feedbackResult.message).toContain("**@carol** commented:");
+    expect(feedbackResult.message).toContain("> Also check the docs.");
+
+    // 3. Merge conflict triggers rebase notice once per headSha
+    const conflictResult = evaluateBabysitUpdate({
+      target: pr,
+      babysitState: feedbackResult.nextState,
+      probe: {
+        ...baseProbe,
+        headSha: "sha-1",
+        mergeable: "CONFLICTING",
+        mergeStateStatus: "DIRTY",
+      },
+      detail: null,
+      selfLogin: "alice",
+      settings: DEFAULT_HOST_SETTINGS,
+    });
+    expect(conflictResult.hasRebaseNeeded).toBe(true);
+    expect(conflictResult.message).toBe(
+      "PR #42 has merge conflicts with `main` and needs a rebase (https://github.com/org/repo/pull/42).",
+    );
+    expect(conflictResult.nextState.lastRebaseNotifiedHeadSha).toBe("sha-1");
+
+    // 4. Same headSha still conflicting -> does NOT spam again
+    const repeatConflict = evaluateBabysitUpdate({
+      target: pr,
+      babysitState: conflictResult.nextState,
+      probe: {
+        ...baseProbe,
+        headSha: "sha-1",
+        mergeable: "CONFLICTING",
+        mergeStateStatus: "DIRTY",
+      },
+      detail: null,
+      selfLogin: "alice",
+      settings: DEFAULT_HOST_SETTINGS,
+    });
+    expect(repeatConflict.message).toBeNull();
+    expect(repeatConflict.hasRebaseNeeded).toBe(false);
+
+    // 5. UNKNOWN mergeable preserves dedupe state and does not trigger
+    const unknownMergeable = evaluateBabysitUpdate({
+      target: pr,
+      babysitState: conflictResult.nextState,
+      probe: {
+        ...baseProbe,
+        headSha: "sha-1",
+        mergeable: "UNKNOWN",
+        mergeStateStatus: "UNKNOWN",
+      },
+      detail: null,
+      selfLogin: "alice",
+      settings: DEFAULT_HOST_SETTINGS,
+    });
+    expect(unknownMergeable.message).toBeNull();
+    expect(unknownMergeable.nextState.lastRebaseNotifiedHeadSha).toBe("sha-1");
+
+    // 6. Cleanly MERGEABLE clears lastRebaseNotifiedHeadSha so a later conflict on the same SHA notifies again
+    const resolvedConflict = evaluateBabysitUpdate({
+      target: pr,
+      babysitState: conflictResult.nextState,
+      probe: {
+        ...baseProbe,
+        headSha: "sha-1",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+      },
+      detail: null,
+      selfLogin: "alice",
+      settings: DEFAULT_HOST_SETTINGS,
+    });
+    expect(resolvedConflict.message).toBeNull();
+    expect(resolvedConflict.nextState.lastRebaseNotifiedHeadSha).toBeNull();
+
+    const reconflicted = evaluateBabysitUpdate({
+      target: pr,
+      babysitState: resolvedConflict.nextState,
+      probe: {
+        ...baseProbe,
+        headSha: "sha-1",
+        mergeable: "CONFLICTING",
+        mergeStateStatus: "DIRTY",
+      },
+      detail: null,
+      selfLogin: "alice",
+      settings: DEFAULT_HOST_SETTINGS,
+    });
+    expect(reconflicted.hasRebaseNeeded).toBe(true);
+
+    // 7. BEHIND without conflicts does NOT trigger rebase
+    const behindOnly = evaluateBabysitUpdate({
+      target: pr,
+      babysitState: resolvedConflict.nextState,
+      probe: {
+        ...baseProbe,
+        headSha: "sha-1",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "BEHIND",
+      },
+      detail: null,
+      selfLogin: "alice",
+      settings: DEFAULT_HOST_SETTINGS,
+    });
+    expect(behindOnly.message).toBeNull();
+    expect(behindOnly.hasRebaseNeeded).toBe(false);
+
+    // 8. planBabysitDetailFetch fetches reviewThreads when reviewsCount increases
+    const plan = planBabysitDetailFetch(
+      { ...baseProbe, reviewsCount: 4, reviewThreadsCount: 2, commentsCount: 2 },
+      {
+        updatedAt: baseProbe.updatedAt,
+        headSha: baseProbe.headSha,
+        state: "OPEN",
+        commentsCount: 2,
+        reviewsCount: 3,
+        reviewThreadsCount: 2,
+        checksState: null,
+      },
+      initial,
+    );
+    expect(plan).toEqual({
+      includeComments: false,
+      includeReviews: true,
+      includeReviewThreads: true,
+    });
+  });
+
+  it("pairs with GitHub snooze without bouncing snoozed/unsnoozed, retries failed sends, and wakes on bare approval", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+
+    const sentMessages: Array<{ agentId: string; text: string; options: unknown }> = [];
+    let failNextSend = false;
+    let fetchCount = 0;
+
+    const makeWs = (
+      id: string,
+      prNum: number,
+      babysitOverride: boolean | null,
+      snoozed: boolean,
+    ) => {
+      const target = parseGitHubUrl(`https://github.com/org/repo/pull/${prNum}`)!;
+      return {
+        id,
+        name: `ws-${id}`,
+        title: `PR #${prNum}`,
+        projectId: "proj-1",
+        projectKind: "git" as const,
+        projectRootPath: "/tmp/repo",
+        workspaceDirectory: `/tmp/repo-${id}`,
+        background: false,
+        archivingAt: null,
+        pinnedAt: null,
+        createdAt: "2026-12-10T10:00:00.000Z",
+        status: "done" as const,
+        statusEnteredAt: "2026-12-10T11:00:00.000Z",
+        lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+        activityAt: "2026-12-10T11:00:00.000Z",
+        githubRuntime: {
+          refreshedAt: "2026-12-10T11:55:00.000Z",
+          pullRequest: {
+            number: prNum,
+            url: target.url,
+            title: `Feature ${prNum}`,
+            state: "OPEN",
+            baseRefName: "main",
+            headRefName: `feat/${prNum}`,
+            isMerged: false,
+            isDraft: false,
+            mergeable: "MERGEABLE" as const,
+            repoOwner: "org",
+            repoName: "repo",
+          },
+        },
+        metadata: {
+          [STATE_META_KEY]: {
+            ...DEFAULT_SIDEBAR_STATE,
+            babysit: babysitOverride,
+          },
+          ...(snoozed
+            ? {
+                [SNOOZE_META_KEY]: {
+                  mode: "github",
+                  snoozedAt: "2026-12-10T12:00:00.000Z",
+                  snoozedUntil: null,
+                  github: {
+                    target,
+                    triggers: DEFAULT_GITHUB_TRIGGERS,
+                    baseline: null,
+                    status: "pending_baseline",
+                    checkRequestedAt: null,
+                    lastError: null,
+                  },
+                } satisfies WorkspaceSnooze,
+              }
+            : {}),
+        } as Record<string, unknown>,
+      };
+    };
+
+    // ws1: GitHub-snoozed, inherits global default
+    // ws2: GitHub-snoozed, explicitly opted out (babysit: false)
+    // ws3: NOT snoozed, explicitly babysit: true -> must NOT poll or babysit until snoozed on GitHub!
+    const ws1 = makeWs("ws-1", 501, null, true);
+    const ws2 = makeWs("ws-2", 502, false, true);
+    const ws3 = makeWs("ws-3", 503, true, false);
+    const wsById = new Map([
+      [ws1.id, ws1],
+      [ws2.id, ws2],
+      [ws3.id, ws3],
+    ]);
+    let workspaceListener: ((update: unknown) => void) | null = null;
+
+    let stage1Phase: "init" | "review" | "conflict" | "approved" = "init";
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      fetchCount += 1;
+      const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
+      if (query.includes("d0:")) {
+        const d0 =
+          stage1Phase === "approved"
+            ? {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T12:06:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha-501",
+                headRefName: "feat/501",
+                baseRefName: "main",
+                mergeable: "MERGEABLE",
+                mergeStateStatus: "CLEAN",
+                reviewDecision: "approved",
+                comments: { nodes: [] },
+                reviews: {
+                  nodes: [
+                    {
+                      id: "rev-501-approve",
+                      state: "APPROVED",
+                      body: "",
+                      submittedAt: "2026-12-10T12:06:00.000Z",
+                      url: "https://github.com/org/repo/pull/501#pullrequestreview-2",
+                      author: { __typename: "User", login: "reviewer" },
+                    },
+                  ],
+                },
+                reviewThreads: { nodes: [] },
+              }
+            : {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T12:03:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha-501",
+                headRefName: "feat/501",
+                baseRefName: "main",
+                mergeable: "MERGEABLE",
+                mergeStateStatus: "CLEAN",
+                reviewDecision: "changes_requested",
+                comments: { nodes: [] },
+                reviews: {
+                  nodes: [
+                    {
+                      id: "rev-501",
+                      state: "CHANGES_REQUESTED",
+                      body: "Please add error handling.",
+                      submittedAt: "2026-12-10T12:03:00.000Z",
+                      url: "https://github.com/org/repo/pull/501#pullrequestreview-1",
+                      author: { __typename: "User", login: "reviewer" },
+                    },
+                  ],
+                },
+                reviewThreads: {
+                  nodes: [
+                    {
+                      isResolved: false,
+                      path: "src/index.ts",
+                      line: 18,
+                      originalLine: 18,
+                      comments: {
+                        nodes: [
+                          {
+                            id: "tc-501",
+                            body: "Throw a typed error here.",
+                            createdAt: "2026-12-10T12:02:55.000Z",
+                            url: "https://github.com/org/repo/pull/501#discussion_r10",
+                            author: { __typename: "User", login: "reviewer" },
+                            pullRequestReview: { submittedAt: "2026-12-10T12:03:00.000Z" },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              };
+        return new Response(
+          JSON.stringify({
+            data: {
+              rateLimit: { remaining: 4990, resetAt: "2026-12-10T13:00:00.000Z" },
+              viewer: { login: "alice" },
+              r0: { d0 },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      const pr501 =
+        stage1Phase === "init"
+          ? {
+              state: "OPEN",
+              isDraft: false,
+              updatedAt: "2026-12-10T11:55:00.000Z",
+              mergedAt: null,
+              closedAt: null,
+              headRefOid: "sha-501",
+              baseRefName: "main",
+              mergeable: "MERGEABLE",
+              mergeStateStatus: "CLEAN",
+              comments: { totalCount: 0 },
+              reviews: { totalCount: 0 },
+              reviewThreads: { totalCount: 0 },
+            }
+          : stage1Phase === "review"
+            ? {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T12:03:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha-501",
+                baseRefName: "main",
+                mergeable: "MERGEABLE",
+                mergeStateStatus: "CLEAN",
+                comments: { totalCount: 0 },
+                reviews: { totalCount: 1 },
+                reviewThreads: { totalCount: 1 },
+              }
+            : stage1Phase === "conflict"
+              ? {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T12:03:00.000Z",
+                  mergedAt: null,
+                  closedAt: null,
+                  headRefOid: "sha-501",
+                  baseRefName: "main",
+                  mergeable: "CONFLICTING",
+                  mergeStateStatus: "DIRTY",
+                  comments: { totalCount: 0 },
+                  reviews: { totalCount: 1 },
+                  reviewThreads: { totalCount: 1 },
+                }
+              : {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T12:06:00.000Z",
+                  mergedAt: null,
+                  closedAt: null,
+                  headRefOid: "sha-501",
+                  baseRefName: "main",
+                  mergeable: "MERGEABLE",
+                  mergeStateStatus: "CLEAN",
+                  comments: { totalCount: 0 },
+                  reviews: { totalCount: 2 },
+                  reviewThreads: { totalCount: 1 },
+                };
+
+      const pr502 = {
+        state: "OPEN",
+        isDraft: false,
+        updatedAt: "2026-12-10T11:55:00.000Z",
+        mergedAt: null,
+        closedAt: null,
+        headRefOid: "sha-502",
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        comments: { totalCount: 0 },
+        reviews: { totalCount: 0 },
+        reviewThreads: { totalCount: 0 },
+      };
+
+      const r0: Record<string, unknown> = {};
+      if (query.includes("pullRequest(number: 501)")) r0.t0 = pr501;
+      if (query.includes("pullRequest(number: 502)")) {
+        r0[query.includes("pullRequest(number: 501)") ? "t1" : "t0"] = pr502;
+      }
+      // Unsnoozed ws3 (#503) must NEVER be queried!
+      expect(query).not.toContain("pullRequest(number: 503)");
+
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4995, resetAt: "2026-12-10T13:00:00.000Z" },
+            r0,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const authStore = new GitHubAuthStore();
+    vi.spyOn(authStore, "resolveAuthDetailed").mockResolvedValue({
+      auth: { host: "github.com", token: "tok", source: "gh" },
+      error: null,
+    });
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [ws1, ws2, ws3],
+          subscription: { release: async () => {} },
+        }),
+        ref: (id: string) => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            const target = wsById.get(id)!;
+            target.metadata = { ...target.metadata, ...patch };
+            workspaceListener?.({ kind: "upsert", workspace: { ...target } });
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "agent-1",
+                workspaceId: "ws-1",
+                cwd: "/tmp/repo-ws-1",
+                background: false,
+                archivedAt: null,
+                status: "idle",
+                updatedAt: "2026-12-10T11:50:00.000Z",
+                labels: {},
+              },
+            },
+          ],
+        }),
+        ref: (agentId: string) => ({
+          send: async (text: string, options?: unknown) => {
+            if (failNextSend) {
+              failNextSend = false;
+              throw new Error("transient send failure");
+            }
+            sentMessages.push({ agentId, text, options });
+            // Simulate Paseo advancing lastUserMessageAt & emitting workspace_update when send() runs!
+            ws1.lastUserMessageAt = new Date(Date.now() + 25).toISOString();
+            workspaceListener?.({ kind: "upsert", workspace: { ...ws1 } });
+          },
+        }),
+      },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      authStore,
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      babysitByDefault: true,
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Baseline capture initialized ws1 (babysat), skipped ws2 (babysit: false) and ws3 (not snoozed)
+      expect(readWorkspaceSnooze(ws1.metadata)?.github?.status).toBe("watching");
+      expect(readWorkspaceBabysit(ws1.metadata)?.targetKey).toBe("pr:github.com:org/repo#501");
+      expect(readWorkspaceBabysit(ws2.metadata)).toBeNull();
+      expect(readWorkspaceBabysit(ws3.metadata)).toBeNull();
+      expect(sentMessages).toHaveLength(0);
+
+      // Poll 1: review + inline comment arrive, first send fails transiently -> stays snoozed & retries!
+      stage1Phase = "review";
+      failNextSend = true;
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(0);
+      expect(readWorkspaceSnooze(ws1.metadata)?.github?.status).toBe("watching");
+      expect(readWorkspaceBabysit(ws1.metadata)?.deliveredIds).toEqual([]);
+
+      // Poll 2: retry succeeds -> review fed to thread AND workspace STAYS SNOOZED (no unsnooze bounce!)
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0]!.agentId).toBe("agent-1");
+      expect(sentMessages[0]!.options).toEqual({ activeTurnBehavior: "queue" });
+      expect(sentMessages[0]!.text).toContain("PR #501 received new review feedback");
+      expect(sentMessages[0]!.text).toContain("Please add error handling.");
+      expect(sentMessages[0]!.text).toContain("`src/index.ts:18`");
+      expect(sentMessages[0]!.text).toContain("Throw a typed error here.");
+      expect(readWorkspaceBabysit(ws1.metadata)?.deliveredIds).toEqual(["rev-501", "tc-501"]);
+      const snoozeAfterReview = readWorkspaceSnooze(ws1.metadata);
+      expect(snoozeAfterReview?.github?.status).toBe("watching");
+      expect(isSnoozedWorkspaceResumed(snoozeAfterReview, ws1.lastUserMessageAt)).toBe(false);
+
+      // Poll 3: PR becomes CONFLICTING -> rebase notice sent via Stage-1 only, STILL STAYS SNOOZED!
+      stage1Phase = "conflict";
+      const fetchesBeforeConflict = fetchCount;
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(fetchCount).toBe(fetchesBeforeConflict + 1);
+      expect(sentMessages).toHaveLength(2);
+      expect(sentMessages[1]!.text).toBe(
+        "PR #501 has merge conflicts with `main` and needs a rebase (https://github.com/org/repo/pull/501).",
+      );
+      expect(readWorkspaceBabysit(ws1.metadata)?.lastRebaseNotifiedHeadSha).toBe("sha-501");
+      const snoozeAfterConflict = readWorkspaceSnooze(ws1.metadata);
+      expect(snoozeAfterConflict?.github?.status).toBe("watching");
+      expect(isSnoozedWorkspaceResumed(snoozeAfterConflict, ws1.lastUserMessageAt)).toBe(false);
+
+      // Verify a real human message after the grace window WOULD resume/unsnooze
+      const laterHumanPromptIso = new Date(
+        Date.parse(snoozeAfterConflict!.lastBabysitPromptAt!) + BABYSIT_PROMPT_GRACE_MS + 1_000,
+      ).toISOString();
+      expect(isSnoozedWorkspaceResumed(snoozeAfterConflict, laterHumanPromptIso)).toBe(true);
+
+      // Poll 4: bare APPROVED review -> babysit does NOT prompt agent, snooze WAKES workspace for user!
+      stage1Phase = "approved";
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(2);
+      expect(readWorkspaceSnooze(ws1.metadata)).toBeNull();
+      expect(readSidebarState(ws1.metadata).woke?.summary).toBe("Approved by @reviewer");
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("only enables babysit on GitHub-snoozed open PRs (ignores unsnoozed, time-snoozed, settled, hidden, merged, and issue targets)", () => {
+    const prTarget = parseGitHubUrl("https://github.com/org/repo/pull/10")!;
+    const issueTarget = parseGitHubUrl("https://github.com/org/repo/issues/99")!;
+    const openPr = {
+      number: 10,
+      url: prTarget.url,
+      state: "OPEN",
+      isDraft: false,
+      isMerged: false,
+      checksState: null,
+      reviewDecision: null,
+      repoOwner: "org",
+      repoName: "repo",
+      isManualOverride: false,
+    };
+    const ghSnooze: WorkspaceSnooze = {
+      mode: "github",
+      snoozedAt: "2026-12-10T12:00:00.000Z",
+      snoozedUntil: null,
+      github: {
+        target: prTarget,
+        triggers: DEFAULT_GITHUB_TRIGGERS,
+        baseline: null,
+        status: "watching",
+        checkRequestedAt: null,
+        lastError: null,
+      },
+    };
+    const timeSnooze: WorkspaceSnooze = {
+      mode: "time",
+      snoozedAt: "2026-12-10T12:00:00.000Z",
+      snoozedUntil: "2026-12-10T15:00:00.000Z",
+      github: null,
+    };
+    const issueSnooze: WorkspaceSnooze = {
+      ...ghSnooze,
+      github: { ...ghSnooze.github!, target: issueTarget },
+    };
+    const ws = {
+      id: "ws-1",
+      background: false,
+      archivingAt: null,
+      githubRuntime: null,
+    } as unknown as Parameters<typeof resolveBabysitPrTarget>[0];
+
+    expect(
+      resolveBabysitPrTarget(ws, { ...DEFAULT_SIDEBAR_STATE, babysit: true }, ghSnooze, openPr, {
+        babysitByDefault: false,
+      })?.number,
+    ).toBe(10);
+    // Not snoozed or time-only snoozed -> null
+    expect(
+      resolveBabysitPrTarget(ws, { ...DEFAULT_SIDEBAR_STATE, babysit: true }, null, openPr, {
+        babysitByDefault: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveBabysitPrTarget(ws, { ...DEFAULT_SIDEBAR_STATE, babysit: true }, timeSnooze, openPr, {
+        babysitByDefault: false,
+      }),
+    ).toBeNull();
+    // Settled, hidden, merged, or issue snooze -> null
+    expect(
+      resolveBabysitPrTarget(
+        ws,
+        { ...DEFAULT_SIDEBAR_STATE, babysit: true, settled: true },
+        ghSnooze,
+        openPr,
+        { babysitByDefault: false },
+      ),
+    ).toBeNull();
+    expect(
+      resolveBabysitPrTarget(
+        ws,
+        { ...DEFAULT_SIDEBAR_STATE, babysit: true, hidden: true },
+        ghSnooze,
+        openPr,
+        { babysitByDefault: false },
+      ),
+    ).toBeNull();
+    expect(
+      resolveBabysitPrTarget(
+        ws,
+        { ...DEFAULT_SIDEBAR_STATE, babysit: true },
+        ghSnooze,
+        { ...openPr, state: "MERGED", isMerged: true },
+        { babysitByDefault: false },
+      ),
+    ).toBeNull();
+    expect(
+      resolveBabysitPrTarget(ws, { ...DEFAULT_SIDEBAR_STATE, babysit: true }, issueSnooze, openPr, {
+        babysitByDefault: false,
+      }),
+    ).toBeNull();
   });
 });

@@ -4,12 +4,14 @@ import { Icon, ProjectIcon } from "@getpaseo/plugin/client/ui";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import {
+  getGitHubSnoozeWatches,
   PR_META_KEY,
   SNOOZE_META_KEY,
   STATE_META_KEY,
   parseSidebarStateValue,
   parseWorkspacePrValue,
   parseWorkspaceSnoozeValue,
+  resolveEffectiveBabysit,
   type WorkspacePrSummary,
   type WorkspaceSidebarState,
 } from "../shared/metadata";
@@ -357,6 +359,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   cardDisplay = DEFAULT_CARD_DISPLAY,
   triageShelves = false,
   stickyReview = false,
+  babysitByDefault = false,
   callbacks,
 }: {
   readonly reference: WorkspaceRef;
@@ -368,6 +371,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   readonly cardDisplay?: CardDisplaySettings;
   readonly triageShelves?: boolean;
   readonly stickyReview?: boolean;
+  readonly babysitByDefault?: boolean;
   readonly callbacks: WorkspaceRowCallbacks;
 }) {
   const row = useOverlaidWorkspace(reference, selectRowData);
@@ -439,6 +443,17 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   const woke = section !== "snoozed" && section !== "settled" && section !== "hidden" ? state.woke : null;
   const isWoke = woke !== null;
   const isSlim = section === "snoozed" || section === "settled" || section === "hidden";
+  const hasSnoozedPrWatch =
+    section === "snoozed" &&
+    Boolean(snooze?.github) &&
+    getGitHubSnoozeWatches(snooze!.github!).some((watch) => watch.target.kind === "pr");
+  const isActivelyBabysitting =
+    hasSnoozedPrWatch && resolveEffectiveBabysit(state, babysitByDefault);
+  const isBabysitArmedOnPr =
+    section !== "settled" &&
+    section !== "hidden" &&
+    state.babysit === true &&
+    ((pr !== null && !pr.isMerged && pr.state === "OPEN") || state.githubTarget?.kind === "pr");
   const snoozeHasError = snooze?.github?.status === "error";
   const showQuickActions = !compact && hovered;
   const hasDiffStat =
@@ -518,6 +533,14 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     const slimTrailingContent =
       section === "snoozed" && snooze ? (
         <>
+          {isActivelyBabysitting && cardDisplay.showStatusBadge && effectiveIndicator === "running" ? (
+            <Text style={styles.slimRunningText}>Working</Text>
+          ) : isActivelyBabysitting && cardDisplay.showStatusBadge && effectiveIndicator === "needs_input" ? (
+            <Text style={styles.slimWarningText}>Input</Text>
+          ) : null}
+          {isActivelyBabysitting ? (
+            <Icon name="Baby" size={11} color={colors.accent} />
+          ) : null}
           <Icon
             name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "Moon"}
             size={11}
@@ -770,7 +793,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
       key: "pr",
       node: (
         <GitHubMetaLink
-          accessibilityLabel={`Open pull request #${pr.number}${checks ? `, checks ${checks.label}` : ""}`}
+          accessibilityLabel={`Open pull request #${pr.number}${checks ? `, checks ${checks.label}` : ""}${isBabysitArmedOnPr ? ", babysit enabled" : ""}`}
           icon={prVisual.icon}
           iconColor={prVisual.color}
           label={`#${pr.number}`}
@@ -785,6 +808,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
           ) : cardDisplay.showPrChecks && pr.reviewDecision === "approved" && pr.state === "OPEN" ? (
             <Icon name="Check" size={11} color={colors.statusSuccess} />
           ) : null}
+          {isBabysitArmedOnPr ? <Icon name="Baby" size={11} color={colors.foregroundMuted} /> : null}
         </GitHubMetaLink>
       ),
     });

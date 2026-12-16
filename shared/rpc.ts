@@ -21,3 +21,11 @@ export const checkGitHubAuthRpc = defineRpc({
     error: z.string().nullable(),
   }),
 });
+
+export const getBabysitSettingsRpc = defineRpc({
+  name: "babysit.get_settings",
+  input: z.object({}),
+  output: z.object({
+    babysitByDefault: z.boolean(),
+  }),
+});

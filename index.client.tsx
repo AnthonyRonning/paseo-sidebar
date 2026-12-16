@@ -5,6 +5,7 @@ import {
   readWorkspacePr,
   resolveEffectiveGitHubTargets,
 } from "./shared/metadata";
+import { getBabysitSettingsRpc } from "./shared/rpc";
 import {
   createInboxSidebarSettingsScreen,
   INBOX_SIDEBAR_VIEW_ID,
@@ -17,6 +18,7 @@ import {
   requestRegenerateTitle,
   settleWorkspace,
   snoozeWorkspaceGitHub,
+  toggleBabysitWorkspace,
   togglePinWorkspace,
   unhideWorkspace,
   unsettleWorkspace,
@@ -161,6 +163,21 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeToggleBabysitCmd = client.addCommandCenterItem({
+    id: "toggle-babysit",
+    title: "Toggle PR babysit",
+    icon: "Baby",
+    context: "workspace",
+    keywords: ["babysit", "pr", "review", "rebase", "watch"],
+    async onSelect({ paseo, rpc, workspace }) {
+      const state = readSidebarState(workspace.metadata);
+      const { babysitByDefault } = await rpc(getBabysitSettingsRpc, {}).catch(() => ({
+        babysitByDefault: false,
+      }));
+      await toggleBabysitWorkspace(paseo, workspace.ref, state, babysitByDefault);
+    },
+  });
+
   const removeRegenerateTitleCmd = client.addCommandCenterItem({
     id: "regenerate-title",
     title: "Regenerate workspace title",
@@ -174,6 +191,7 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     removeRegenerateTitleCmd();
+    removeToggleBabysitCmd();
     removeToggleHideCmd();
     removeTogglePinCmd();
     removeToggleSettleCmd();

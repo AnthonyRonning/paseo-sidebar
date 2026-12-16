@@ -3,15 +3,19 @@ import type {
   PluginNotifications,
 } from "@getpaseo/plugin/server";
 import {
+  BABYSIT_META_KEY,
   compactMetadataPatch,
   getGitHubSnoozeWatches,
+  gitHubTargetIdentity,
   hasPendingGitHubBaselines,
   ICON_META_KEY,
   PR_META_KEY,
   prSummariesEqual,
   readSidebarState,
+  readWorkspaceBabysit,
   readWorkspacePr,
   readWorkspaceSnooze,
+  resolveEffectiveBabysit,
   SNOOZE_META_KEY,
   STATE_META_KEY,
   type SettledReason,
@@ -26,7 +30,7 @@ import {
 } from "../shared/sections";
 import { stableJson } from "../shared/optimistic-metadata";
 import { DEFAULT_HOST_SETTINGS, type SidebarHostValues } from "../shared/settings";
-import { isSnoozedWorkspaceResumed } from "../shared/snooze";
+import { BABYSIT_PROMPT_GRACE_MS, isSnoozedWorkspaceResumed } from "../shared/snooze";
 import { runBounded } from "./async-utils";
 import { hasAnyAutoArchiveRule } from "./auto-archive";
 import { AutoArchiveRunner } from "./auto-archive-runner";
@@ -46,6 +50,7 @@ import {
   doesPrSummaryMatchTarget,
   normalizeRuntimePrSummary,
 } from "./pr-sync";
+import { resolveBabysitPrTarget } from "./pr-babysitter";
 import { logError } from "./runtime-globals";
 import { generateWorkspaceTitle } from "./title-generator";
 
@@ -152,6 +157,32 @@ export class WorkspaceMonitor {
       this.githubPoller.schedulePoll({ reset: true });
     } else {
       this.githubPoller.schedulePoll();
+    }
+    if (previous.babysitByDefault !== next.babysitByDefault) {
+      const initIds: string[] = [];
+      for (const workspace of this.workspaces.values()) {
+        if (workspace.background || workspace.archivingAt != null) continue;
+        const state = readSidebarState(workspace.metadata);
+        const snooze = readWorkspaceSnooze(workspace.metadata);
+        const currentPr = readWorkspacePr(workspace.metadata);
+        const target = resolveBabysitPrTarget(workspace, state, snooze, currentPr, next);
+        const cursor = readWorkspaceBabysit(workspace.metadata);
+        const babysitEnabled = resolveEffectiveBabysit(state, next.babysitByDefault);
+        if (!target) {
+          this.githubPoller.clearBabysitTracking(workspace.id);
+          if (cursor !== null && (!babysitEnabled || state.settled || state.hidden)) {
+            void this.safeSetMetadata(workspace.id, { [BABYSIT_META_KEY]: null });
+          }
+        } else if (
+          snooze?.github?.status !== "pending_baseline" &&
+          (!cursor || cursor.targetKey !== gitHubTargetIdentity(target))
+        ) {
+          initIds.push(workspace.id);
+        }
+      }
+      if (initIds.length > 0) {
+        void this.githubPoller.syncBabysitWorkspaces(initIds);
+      }
     }
     this.autoSettleRunner.scheduleTimeWake();
     if (previous.inactivitySettleDays !== next.inactivitySettleDays) {
@@ -281,6 +312,7 @@ export class WorkspaceMonitor {
     this.confirmWrites(workspace);
     if (workspace.background || workspace.archivingAt != null) {
       this.githubPoller.clearSnoozeTracking(workspace.id);
+      this.githubPoller.clearBabysitTracking(workspace.id);
       this.locallySettledIds.delete(workspace.id);
       return;
     }
@@ -361,15 +393,27 @@ export class WorkspaceMonitor {
     const previousSnooze = previous ? readWorkspaceSnooze(previous.metadata) : null;
     const prevPromptMs = previous?.lastUserMessageAt ? Date.parse(previous.lastUserMessageAt) : 0;
     const nextPromptMs = workspace.lastUserMessageAt ? Date.parse(workspace.lastUserMessageAt) : 0;
+    const babysitPromptMs = snooze?.lastBabysitPromptAt
+      ? Date.parse(snooze.lastBabysitPromptAt)
+      : Number.NaN;
+    const promptWithinBabysitGrace =
+      this.githubPoller.isWithinBabysitSendGrace(workspace.id) ||
+      (Number.isFinite(babysitPromptMs) &&
+        Number.isFinite(nextPromptMs) &&
+        nextPromptMs > 0 &&
+        nextPromptMs <= babysitPromptMs + BABYSIT_PROMPT_GRACE_MS);
     const promptAdvancedWhileSnoozed =
       previousSnooze !== null &&
+      !promptWithinBabysitGrace &&
       Number.isFinite(nextPromptMs) &&
       nextPromptMs > 0 &&
       nextPromptMs > (Number.isFinite(prevPromptMs) ? prevPromptMs : 0);
 
     let snoozeHandledPrFastPath = false;
+    let snoozeBaselinePending = false;
     if (
       snooze &&
+      !promptWithinBabysitGrace &&
       (isSnoozedWorkspaceResumed(snooze, workspace.lastUserMessageAt) || promptAdvancedWhileSnoozed)
     ) {
       void this.clearSnoozeOnResume(workspace.id);
@@ -379,6 +423,7 @@ export class WorkspaceMonitor {
       snooze.github.status === "pending_baseline" &&
       hasPendingGitHubBaselines(snooze.github)
     ) {
+      snoozeBaselinePending = true;
       void this.githubPoller.captureBaselineForWorkspace(workspace.id);
     } else if (this.githubPoller.handleRuntimePrFastPath(workspace, state, snooze)) {
       snoozeHandledPrFastPath = true;
@@ -412,11 +457,49 @@ export class WorkspaceMonitor {
       void this.githubPoller.refreshManualPrs([workspace]);
     }
 
+    const prevBabysitTarget =
+      previous && previousState
+        ? resolveBabysitPrTarget(previous, previousState, previousSnooze, previousPr, this.settings)
+        : null;
+    const nextBabysitTarget = resolveBabysitPrTarget(
+      workspace,
+      state,
+      snooze,
+      currentPr,
+      this.settings,
+    );
+    const prevBabysitId = prevBabysitTarget ? gitHubTargetIdentity(prevBabysitTarget) : null;
+    const nextBabysitId = nextBabysitTarget ? gitHubTargetIdentity(nextBabysitTarget) : null;
+    const existingBabysitCursor = readWorkspaceBabysit(workspace.metadata);
+    const babysitEnabled = resolveEffectiveBabysit(state, this.settings.babysitByDefault);
+
+    if (!nextBabysitTarget) {
+      if (prevBabysitTarget) {
+        this.githubPoller.clearBabysitTracking(workspace.id);
+      }
+      if (existingBabysitCursor !== null && (!babysitEnabled || state.settled || state.hidden)) {
+        void this.safeSetMetadata(workspace.id, { [BABYSIT_META_KEY]: null });
+      }
+    } else if (!snoozeBaselinePending) {
+      const cursorMatches = existingBabysitCursor?.targetKey === nextBabysitId;
+      const runtimeMergeableBecameConflicting =
+        workspace.githubRuntime?.pullRequest?.mergeable === "CONFLICTING" &&
+        previous?.githubRuntime?.pullRequest?.mergeable !== "CONFLICTING";
+      if (!cursorMatches || prevBabysitId !== nextBabysitId || runtimeMergeableBecameConflicting) {
+        void this.githubPoller.syncBabysitWorkspaces([workspace.id]);
+      }
+    }
+
     const githubSnoozeChanged =
       !previous ||
       previousSnooze?.mode !== snooze?.mode ||
       Boolean(previousSnooze?.github) !== Boolean(snooze?.github);
-    if (githubSnoozeChanged || targetChanged || wasManualPrPollable !== isManualPrPollable) {
+    if (
+      githubSnoozeChanged ||
+      targetChanged ||
+      wasManualPrPollable !== isManualPrPollable ||
+      prevBabysitId !== nextBabysitId
+    ) {
       this.githubPoller.schedulePoll();
     }
 
@@ -433,6 +516,8 @@ export class WorkspaceMonitor {
 
     const syncMetadataWorkspaces: PaseoWorkspace[] = [];
     const startupManualPrWorkspaces: PaseoWorkspace[] = [];
+    const startupBabysitInitIds: string[] = [];
+    const staleBabysitWorkspaceIds: string[] = [];
     const legacyIconWorkspaceIds: string[] = [];
     const pendingBaselineIds: string[] = [];
     const resumedSettled: Array<{ readonly id: string; readonly state: WorkspaceSidebarState }> = [];
@@ -495,6 +580,29 @@ export class WorkspaceMonitor {
           );
       }
 
+      const isPendingBaseline =
+        snooze?.github?.status === "pending_baseline" &&
+        hasPendingGitHubBaselines(snooze.github);
+      const babysitTarget = resolveBabysitPrTarget(
+        workspace,
+        state,
+        snooze,
+        currentPr,
+        this.settings,
+      );
+      const existingBabysit = readWorkspaceBabysit(workspace.metadata);
+      const babysitEnabled = resolveEffectiveBabysit(state, this.settings.babysitByDefault);
+      if (babysitTarget) {
+        if (
+          !isPendingBaseline &&
+          (!existingBabysit || existingBabysit.targetKey !== gitHubTargetIdentity(babysitTarget))
+        ) {
+          startupBabysitInitIds.push(workspace.id);
+        }
+      } else if (existingBabysit !== null && (!babysitEnabled || state.settled || state.hidden)) {
+        staleBabysitWorkspaceIds.push(workspace.id);
+      }
+
       const matchesRuntimePr =
         state.githubTarget?.kind === "pr" &&
         Boolean(workspace.githubRuntime?.pullRequest) &&
@@ -542,10 +650,15 @@ export class WorkspaceMonitor {
         if (this.disposed) return;
         await this.safeSetMetadata(workspaceId, { [ICON_META_KEY]: null });
       }),
+      runBounded(staleBabysitWorkspaceIds, STARTUP_CONCURRENCY, async (workspaceId) => {
+        if (this.disposed) return;
+        await this.safeSetMetadata(workspaceId, { [BABYSIT_META_KEY]: null });
+      }),
       runBounded(syncMetadataWorkspaces, STARTUP_CONCURRENCY, async (workspace) => {
         if (this.disposed) return;
         await this.syncWorkspacePrMetadata(workspace, { refreshManualPr: false });
       }),
+      this.githubPoller.syncBabysitWorkspaces(startupBabysitInitIds),
       this.githubPoller.syncBaselinesAndManualPrsBatch(
         pendingBaselineIds,
         startupManualPrWorkspaces,
@@ -751,6 +864,7 @@ export class WorkspaceMonitor {
     extraPatch?: Record<string, unknown>,
   ): Promise<void> {
     this.githubPoller.clearSnoozeTracking(workspaceId);
+    this.githubPoller.clearBabysitTracking(workspaceId);
     if (isPinned) {
       try {
         await this.paseo.workspaces.ref(workspaceId).setPinned(false);
@@ -774,6 +888,7 @@ export class WorkspaceMonitor {
     const ok = await this.safeSetMetadata(workspaceId, {
       ...(extraPatch ?? {}),
       [SNOOZE_META_KEY]: null,
+      [BABYSIT_META_KEY]: null,
       [STATE_META_KEY]: nextState,
     });
     if (!ok) {

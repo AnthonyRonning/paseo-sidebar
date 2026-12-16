@@ -20,6 +20,7 @@ import {
   readSidebarState,
   readWorkspacePr,
   readWorkspaceSnooze,
+  resolveEffectiveBabysit,
   resolveEffectiveGitHubTarget,
   resolveEffectiveGitHubTargets,
   type WorkspaceSidebarState,
@@ -54,6 +55,7 @@ import {
   snoozeWorkspaceGitHub,
   snoozeWorkspaceTime,
   toggleAutoSettleWorkspace,
+  toggleBabysitWorkspace,
   togglePinWorkspace,
   unhideWorkspace,
   unsettleWorkspace,
@@ -435,6 +437,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       cardDisplay={stableCardDisplay}
       triageShelves={triageShelves}
       stickyReview={stickyReview}
+      babysitByDefault={hostValues.babysitByDefault}
       callbacks={callbacks}
     />
   );
@@ -861,6 +864,8 @@ function SnoozeModalHost({
       detectedTarget={detectedTarget}
       detectedTargets={detectedTargets}
       defaultTriggers={hostValues.defaultTriggers}
+      babysitEnabled={resolveEffectiveBabysit(state, hostValues.babysitByDefault)}
+      babysitByDefault={hostValues.babysitByDefault}
       theme={theme}
       onSnoozeTime={async (snoozedUntil) => {
         if (!snapshot) return;
@@ -953,6 +958,7 @@ function WorkspaceMenuModalHost({
         directory={snapshot?.directory ?? ""}
         section={target.section}
         triageShelves={triageShelves}
+        babysitByDefault={hostValues.babysitByDefault}
         isPinned={snapshot ? snapshot.pinnedAt !== null : false}
         canMoveUp={canReorderSection && menuIndex > 0}
         canMoveDown={canReorderSection && menuIndex >= 0 && menuIndex < sectionRefs.length - 1}
@@ -1068,6 +1074,20 @@ function WorkspaceMenuModalHost({
         onUnhide={() => {
           if (!snapshot) return;
           void runAction(() => unhideWorkspace(paseo, snapshot.ref, state));
+        }}
+        onToggleBabysit={() => {
+          if (!snapshot) return;
+          void runAction(async () => {
+            const enabled = await toggleBabysitWorkspace(
+              paseo,
+              snapshot.ref,
+              state,
+              hostValues.babysitByDefault,
+            );
+            toast.show(
+              enabled ? "PR babysit enabled for workspace" : "PR babysit disabled for workspace",
+            );
+          });
         }}
         onToggleAutoSettle={() => {
           if (!snapshot) return;
