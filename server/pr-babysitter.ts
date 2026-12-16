@@ -353,11 +353,6 @@ export function evaluateBabysitUpdate(input: {
       if (review.state === "PENDING" || review.state === "DISMISSED") continue;
       const submittedMs = parseMs(review.submittedAt);
       if (submittedMs <= reviewFloorMs || deliveredSet.has(review.id)) continue;
-
-      nextLastReviewAt = maxIsoTimestamp(nextLastReviewAt, review.submittedAt);
-      deliveredSet.add(review.id);
-      nextDeliveredIds.push(review.id);
-
       if (isActorIgnored(review.actor, filterOpts)) continue;
 
       const hasBody = Boolean(review.body?.trim());
@@ -366,6 +361,9 @@ export function evaluateBabysitUpdate(input: {
       if (review.state === "APPROVED" && !hasBody) continue;
       if (review.state === "COMMENTED" && !hasBody) continue;
 
+      nextLastReviewAt = maxIsoTimestamp(nextLastReviewAt, review.submittedAt);
+      deliveredSet.add(review.id);
+      nextDeliveredIds.push(review.id);
       freshReviews.push(review);
     }
 
@@ -375,15 +373,13 @@ export function evaluateBabysitUpdate(input: {
     for (const comment of sortedComments) {
       const effectiveMs = commentEffectiveMs(comment);
       if (effectiveMs <= commentFloorMs || deliveredSet.has(comment.id)) continue;
-
-      nextLastCommentAt = maxIsoTimestamp(nextLastCommentAt, commentEffectiveIso(comment));
-      deliveredSet.add(comment.id);
-      nextDeliveredIds.push(comment.id);
-
       if (isActorIgnored(comment.actor, filterOpts)) continue;
       if (comment.isReviewThreadComment && comment.isResolved === true) continue;
       if (!comment.body?.trim()) continue;
 
+      nextLastCommentAt = maxIsoTimestamp(nextLastCommentAt, commentEffectiveIso(comment));
+      deliveredSet.add(comment.id);
+      nextDeliveredIds.push(comment.id);
       freshComments.push(comment);
     }
   }

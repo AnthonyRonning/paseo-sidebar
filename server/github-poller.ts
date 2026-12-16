@@ -966,21 +966,31 @@ export class GitHubPoller {
     return result;
   }
 
-  private listActiveBabysitWorkspaces(): ActiveBabysitEntry[] {
+  private listActiveBabysitWorkspacesFromSnoozes(
+    activeSnoozes: ReadonlyArray<ActiveGitHubSnoozeEntry>,
+  ): ActiveBabysitEntry[] {
+    if (activeSnoozes.length === 0) return [];
     const settings = this.ctx.getSettings();
+    const seenWorkspaceIds = new Set<string>();
     const result: ActiveBabysitEntry[] = [];
-    for (const workspace of this.ctx.workspaces.values()) {
-      if (workspace.background || workspace.archivingAt != null) continue;
+    for (const entry of activeSnoozes) {
+      const workspace = entry.workspace;
+      if (seenWorkspaceIds.has(workspace.id)) continue;
+      seenWorkspaceIds.add(workspace.id);
       if (this.ctx.isLocallySettled(workspace.id)) continue;
-      const state = readSidebarState(workspace.metadata);
-      const snooze = readWorkspaceSnooze(workspace.metadata);
       const currentPr = readWorkspacePr(workspace.metadata);
-      const target = resolveBabysitPrTarget(workspace, state, snooze, currentPr, settings);
+      const target = resolveBabysitPrTarget(
+        workspace,
+        entry.state,
+        entry.snooze,
+        currentPr,
+        settings,
+      );
       if (!target) continue;
       const rawBabysit = readWorkspaceBabysit(workspace.metadata);
       const babysitState =
         rawBabysit && rawBabysit.targetKey === gitHubTargetIdentity(target) ? rawBabysit : null;
-      result.push({ workspace, state, target, babysitState });
+      result.push({ workspace, state: entry.state, target, babysitState });
     }
     return result;
   }
@@ -1143,18 +1153,24 @@ export class GitHubPoller {
         (!prev.updatedAt || Date.parse(options.updatedAt) > Date.parse(prev.updatedAt))
           ? options.updatedAt
           : prev.updatedAt;
-      const updates = new Map<string, GitHubBaseline>([
-        [
-          targetId,
-          {
-            ...prev,
-            lastReviewAt: nextReviewAt,
-            lastCommentAt: nextCommentAt,
-            updatedAt: nextUpdatedAt,
-          },
-        ],
-      ]);
-      nextGithub = withUpdatedGitHubWatchBaselines(snooze.github, updates);
+      if (
+        nextReviewAt !== prev.lastReviewAt ||
+        nextCommentAt !== prev.lastCommentAt ||
+        nextUpdatedAt !== prev.updatedAt
+      ) {
+        const updates = new Map<string, GitHubBaseline>([
+          [
+            targetId,
+            {
+              ...prev,
+              lastReviewAt: nextReviewAt,
+              lastCommentAt: nextCommentAt,
+              updatedAt: nextUpdatedAt,
+            },
+          ],
+        ]);
+        nextGithub = withUpdatedGitHubWatchBaselines(snooze.github, updates);
+      }
     }
     if (options?.clearCheckRequest) {
       nextGithub = {
@@ -1630,7 +1646,7 @@ export class GitHubPoller {
       const pollableManualPrs = this.listPollableManualPrWorkspaces().filter(
         (entry) => !this.ctx.isLocallySettled(entry.workspace.id),
       );
-      const activeBabysits = this.listActiveBabysitWorkspaces();
+      const activeBabysits = this.listActiveBabysitWorkspacesFromSnoozes(activeSnoozes);
       if (
         activeSnoozes.length === 0 &&
         pollableManualPrs.length === 0 &&
@@ -1996,6 +2012,7 @@ export class GitHubPoller {
           for (const entry of bucket.babysits) {
             if (this.ctx.isDisposed()) return;
             const workspaceId = entry.workspace.id;
+            if (resolvedWorkspaceIds.has(workspaceId)) continue;
             const targetKey = gitHubTargetKey(entry.target);
             const probe = probeResult.snapshots.get(targetKey);
             if (!probe) continue;

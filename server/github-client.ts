@@ -60,7 +60,6 @@ export interface GitHubCommentEvent {
   readonly body?: string | null;
   readonly path?: string | null;
   readonly line?: number | null;
-  readonly diffHunk?: string | null;
   readonly isReviewThreadComment?: boolean;
   readonly isResolved?: boolean;
   readonly reviewSubmittedAt?: string | null;
@@ -312,7 +311,7 @@ function buildTargetDetailSelection(
     "reviewDecision",
   ];
   if (options.includeMergeable) {
-    sections.push("mergeable", "mergeStateStatus", "baseRefName", "headRefName");
+    sections.push("mergeable", "mergeStateStatus", "baseRefName");
   }
   if (includeCommits) {
     sections.push(`commits(last: 5) {
@@ -370,7 +369,7 @@ function buildTargetDetailSelection(
           line
           originalLine
           comments(last: 10) {
-            nodes { id body createdAt url diffHunk author { __typename login } pullRequestReview { submittedAt } }
+            nodes { id body createdAt url author { __typename login } pullRequestReview { submittedAt } }
           }
         }
       }`);
@@ -471,7 +470,6 @@ function parseTargetDetailNode(
           ...(typeof c.body === "string" ? { body: c.body } : {}),
           ...(threadPath !== null ? { path: threadPath } : {}),
           ...(threadLine !== null ? { line: threadLine } : {}),
-          ...(typeof c.diffHunk === "string" ? { diffHunk: c.diffHunk } : {}),
           isReviewThreadComment: true,
           ...(threadResolved !== undefined ? { isResolved: threadResolved } : {}),
           ...(reviewSubmittedAt !== null ? { reviewSubmittedAt } : {}),

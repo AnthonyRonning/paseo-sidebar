@@ -6304,7 +6304,8 @@ describe("PR babysit", () => {
     expect(ignoredResult.message).toBeNull();
     expect(ignoredResult.hasReviewFeedback).toBe(false);
     expect(ignoredResult.hasRebaseNeeded).toBe(false);
-    expect(ignoredResult.stateChanged).toBe(true);
+    expect(ignoredResult.stateChanged).toBe(false);
+    expect(ignoredResult.nextState.deliveredIds).toEqual([]);
 
     // 2. Changes requested + inline review comment (drafted before cursor, submitted after!) + PR comment
     const feedbackResult = evaluateBabysitUpdate({
@@ -6585,6 +6586,8 @@ describe("PR babysit", () => {
       fetchCount += 1;
       const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
       if (query.includes("d0:")) {
+        expect(query).not.toContain("diffHunk");
+        expect(query).not.toContain("headRefName");
         const d0 =
           stage1Phase === "approved"
             ? {
